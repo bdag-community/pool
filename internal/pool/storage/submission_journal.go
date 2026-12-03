@@ -224,7 +224,7 @@ func (s *PostgresStorage) VerifySubmissionJournalV1(ctx context.Context, chainID
 	}
 	if s.bestEffortAccounting.Load() {
 		// A historical accounting dispute is not a reason to stop submitting
-		// independent blocks. An exact known duplicate may still be recovered
+		// independent submissions. An exact known duplicate may still be recovered
 		// for owner allocation, but an unqualified one is never asserted valid.
 		if hold, err := s.verifyUnpricedSubmissionHoldV1(ctx, chainID, backendID); err == nil && hold != nil {
 			s.unpricedSubmissionHold.Store(hold)

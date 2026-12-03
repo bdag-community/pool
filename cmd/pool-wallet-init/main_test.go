@@ -10,7 +10,11 @@ import (
 )
 
 func TestCreateWalletProducesMatchingPrivateConfiguration(t *testing.T) {
-	path := filepath.Join(t.TempDir(), ".env")
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, ".env")
 	address, err := createWallet(path)
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +40,11 @@ func TestCreateWalletProducesMatchingPrivateConfiguration(t *testing.T) {
 }
 
 func TestCreateWalletNeverReplacesExistingConfiguration(t *testing.T) {
-	path := filepath.Join(t.TempDir(), ".env")
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, ".env")
 	original := []byte("operator configuration\n")
 	if err := os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
@@ -47,6 +55,65 @@ func TestCreateWalletNeverReplacesExistingConfiguration(t *testing.T) {
 	after, err := os.ReadFile(path)
 	if err != nil || string(after) != string(original) {
 		t.Fatal("existing configuration changed")
+	}
+}
+
+func TestImportWalletUsesOwnedKeyWithoutReplacingExistingWallet(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(root, "import-key")
+	keyText := strings.Repeat("0", 63) + "1" // public test key; never funded
+	if err := os.WriteFile(keyPath, []byte("0x"+keyText+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, ".env")
+	address, err := importWallet(path, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.HexToECDSA(keyText)
+	if err != nil || address != crypto.PubkeyToAddress(key.PublicKey).Hex() {
+		t.Fatal("imported key did not determine the wallet")
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importWallet(path, keyPath); err == nil {
+		t.Fatal("existing wallet was overwritten")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(before) != string(after) {
+		t.Fatal("existing wallet changed")
+	}
+}
+
+func TestImportWalletRejectsExposedOrSymlinkedKey(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(root, "key")
+	if err := os.WriteFile(keyPath, []byte(strings.Repeat("0", 63)+"1"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(keyPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importWallet(filepath.Join(root, "one.env"), keyPath); err == nil {
+		t.Fatal("accepted a group/world-readable private key")
+	}
+	if err := os.Chmod(keyPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(keyPath, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importWallet(filepath.Join(root, "two.env"), link); err == nil {
+		t.Fatal("accepted a symlinked private key")
 	}
 }
 

@@ -78,6 +78,11 @@ func TestSyntheticRewardToWalletScopedPayout(t *testing.T) {
 	}
 	wallet := crypto.PubkeyToAddress(key.PublicKey)
 	s, ctx := unpricedFixture(t)
+	// This fixture is restricted by journalTestURL to a disposable local test
+	// database. Earlier tests may have installed the payment namespace there.
+	if _, err := s.pool.Exec(ctx, `DROP SCHEMA IF EXISTS pool_payments_v1 CASCADE`); err != nil {
+		t.Fatal(err)
+	}
 	candidate := secondUnpricedCandidate(t)
 	copy(candidate.HeaderBytes[148:168], wallet[:])
 	hash := blake2b.Sum256(candidate.HeaderBytes[:])

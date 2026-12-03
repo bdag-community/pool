@@ -39,6 +39,57 @@ func TestValidateUserEVMAddress(t *testing.T) {
 	}
 }
 
+func TestProducerPayoutAddressDefaultsToPoolOnlyWhenAbsent(t *testing.T) {
+	withPoolCoinbase(t, testPoolCoinbase)
+	producer := "0x05518e03e148c56e426ff9e1cbdb962b4fc5250a"
+	tests := []struct {
+		name, username, want string
+		wantError            bool
+	}{
+		{name: "producer address", username: producer, want: producer},
+		{name: "producer and worker", username: producer + ".rig1", want: producer},
+		{name: "empty", username: "", want: testPoolCoinbase},
+		{name: "worker name", username: "rig1", want: testPoolCoinbase},
+		{name: "empty address and worker", username: ".rig1", want: testPoolCoinbase},
+		{name: "malformed address", username: "0x1234.rig1", wantError: true},
+		{name: "zero address", username: "0x0000000000000000000000000000000000000000", wantError: true},
+		{name: "missing prefix", username: "05518e03e148c56e426ff9e1cbdb962b4fc5250a", wantError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := producerPayoutAddress(tt.username)
+			if (err != nil) != tt.wantError || (!tt.wantError && got != tt.want) {
+				t.Fatalf("payout = %q, error = %v", got, err)
+			}
+		})
+	}
+}
+
+func TestProducerWithoutAddressRequiresConfiguredPoolWallet(t *testing.T) {
+	old := poolAddress
+	poolAddress = ""
+	t.Cleanup(func() { poolAddress = old })
+	if _, err := producerPayoutAddress("rig1"); err == nil {
+		t.Fatal("addressless producer accepted without a pool wallet")
+	}
+}
+
+func TestSubmittedProducerCannotChangePayoutAddress(t *testing.T) {
+	producer := "0x05518e03e148c56e426ff9e1cbdb962b4fc5250a"
+	if err := validateSubmittedProducer(producer+".rig1", producer); err != nil {
+		t.Fatalf("authorized address rejected: %v", err)
+	}
+	if err := validateSubmittedProducer("rig1", producer); err != nil {
+		t.Fatalf("worker-only submit rejected: %v", err)
+	}
+	if err := validateSubmittedProducer(producer, testPoolCoinbase); err == nil {
+		t.Fatal("submitted producer changed the authorized payout")
+	}
+	if err := validateSubmittedProducer("0x1234.rig1", testPoolCoinbase); err == nil {
+		t.Fatal("malformed submitted address was silently redirected")
+	}
+}
+
 func TestAuthorizedWorkerRemainsStableForConnection(t *testing.T) {
 	c := &client{}
 	first := "0x05518e03e148c56e426ff9e1cbdb962b4fc5250a"
@@ -92,5 +143,23 @@ func TestAuthorizeRejectsChangingPayoutAddress(t *testing.T) {
 	payload, ok := response.Error.([]any)
 	if !ok || len(payload) != 2 || payload[0] != float64(24) || c.username != "0x1111111111111111111111111111111111111111" {
 		t.Fatal("changing payout identity was not rejected for the connection")
+	}
+}
+
+func TestAuthorizeBindsProducerOrPoolWallet(t *testing.T) {
+	withPoolCoinbase(t, testPoolCoinbase)
+	old := authorizationsTotal
+	authorizationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "test_authorize_wallet_total"}, []string{"result"})
+	t.Cleanup(func() { authorizationsTotal = old })
+	producer := "0x05518e03e148c56e426ff9e1cbdb962b4fc5250a"
+	for _, tc := range []struct{ input, want string }{{"", testPoolCoinbase}, {"rig1", testPoolCoinbase}, {producer + ".rig1", producer}} {
+		var out bytes.Buffer
+		c := &client{addr: "test-miner", rw: bufio.NewReadWriter(bufio.NewReader(bytes.NewReader(nil)), bufio.NewWriter(&out))}
+		raw, _ := json.Marshal(tc.input)
+		handleAuthorize(c, &stratumRequest{ID: 1, Params: []json.RawMessage{raw}})
+		var response stratumResponse
+		if err := json.Unmarshal(out.Bytes(), &response); err != nil || response.Result != true || c.username != tc.want {
+			t.Fatalf("authorize %q: response=%+v payout=%q error=%v", tc.input, response, c.username, err)
+		}
 	}
 }

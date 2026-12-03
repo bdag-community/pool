@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -349,23 +350,65 @@ func validateUser(username string) (bool, string) {
 	return true, ""
 }
 
+// A producer may authorize with an address, address.worker, or a worker name
+// without an address. Invalid address-like inputs must not silently redirect
+// work to the pool wallet.
+func producerSuppliedAddress(username string) (string, bool, error) {
+	name := strings.TrimSpace(username)
+	address := strings.TrimSpace(strings.SplitN(name, ".", 2)[0])
+	if ok, _ := validateUser(address); ok {
+		return address, true, nil
+	}
+	if strings.HasPrefix(strings.ToLower(address), "0x") {
+		_, reason := validateUser(address)
+		return "", false, errors.New(reason)
+	}
+	if len(address) == 40 {
+		if _, err := hex.DecodeString(address); err == nil {
+			return "", false, errors.New("payout address must start with 0x")
+		}
+	}
+	return "", false, nil
+}
+
+func producerPayoutAddress(username string) (string, error) {
+	address, supplied, err := producerSuppliedAddress(username)
+	if err != nil || supplied {
+		return address, err
+	}
+	_, pool, err := configuredPoolCoinbaseAddress()
+	if err != nil {
+		return "", errors.New("pool payout address is unavailable")
+	}
+	return pool, nil
+}
+
+func validateSubmittedProducer(worker, authorizedAddress string) error {
+	address, supplied, err := producerSuppliedAddress(worker)
+	if err != nil {
+		return err
+	}
+	if supplied && !strings.EqualFold(address, authorizedAddress) {
+		return errors.New("reconnect and authorize the payout address")
+	}
+	return nil
+}
+
 func handleAuthorize(c *client, req *stratumRequest) {
 	params := rawParamsToStrings(req.Params)
-	if len(params) < 1 {
-		sendError(c, req.ID, 24, "missing parameters")
-		return
+	username := ""
+	if len(params) > 0 {
+		username = params[0]
 	}
-	username := params[0] // logic: user.worker
-
-	ok, errMsg := validateUser(username)
-	if !ok {
+	address, err := producerPayoutAddress(username)
+	if err != nil {
 		authorizationsTotal.WithLabelValues("failure").Inc()
-		sendError(c, req.ID, 24, errMsg)
-		log.Printf("❌ [%s] authorize failed (bad user: %s) -- %s", c.addr, username, errMsg)
+		sendError(c, req.ID, 24, err.Error())
+		log.Printf("❌ [%s] authorize failed (bad user: %s) -- %s", c.addr, username, err.Error())
 		return
 	}
 
-	bound, accepted := bindAuthorizedWorker(c, username)
+	bound, accepted := bindAuthorizedWorker(c, address)
 	if !accepted {
 		authorizationsTotal.WithLabelValues("failure").Inc()
 		sendError(c, req.ID, 24, "reconnect to change payout address")
@@ -478,6 +521,14 @@ func (p *submitPipeline) run() error {
 	}
 
 	worker, jobid, extranonce2, ntime, nonce := submitParams.worker, submitParams.jobID, submitParams.extranonce2, submitParams.ntime, submitParams.nonce
+	c.mu.Lock()
+	authorizedAddress := c.username
+	c.mu.Unlock()
+	if err := validateSubmittedProducer(worker, authorizedAddress); err != nil {
+		p.setLifecycle(nil, submitLifecycleNoJob, "rejected", "invalid_payout_identity")
+		sendError(c, req.ID, 24, err.Error())
+		return nil
+	}
 	logRoutineSubmit(c, worker, jobid, extranonce2, ntime, nonce)
 	submittedJobID := jobid
 

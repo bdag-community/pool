@@ -3,10 +3,13 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ecdsa"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -15,6 +18,62 @@ import (
 )
 
 func createWallet(path string) (string, error) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		return "", errors.New("wallet key generation failed")
+	}
+	defer key.D.SetInt64(0)
+	return writeWallet(path, key)
+}
+
+// importWallet reads a private key from an owner-only file rather than a
+// command-line argument. The destination must be new, preserving old wallets.
+func importWallet(path, keyPath string) (string, error) {
+	fullPath, err := filepath.Abs(keyPath)
+	if err != nil {
+		return "", errors.New("invalid private key path")
+	}
+	resolved, err := filepath.EvalSymlinks(fullPath)
+	if err != nil || resolved != fullPath {
+		return "", errors.New("private key path must not contain symlinks")
+	}
+	file, err := os.OpenFile(fullPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", errors.New("cannot open private key file")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return "", errors.New("private key file must be owner-only")
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || owner.Uid != uint32(os.Geteuid()) {
+		return "", errors.New("private key file must be owned by the current user")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 129))
+	defer clear(raw)
+	if err != nil || len(raw) > 128 {
+		return "", errors.New("invalid private key file")
+	}
+	text := bytes.TrimSpace(raw)
+	text = bytes.TrimPrefix(text, []byte("0x"))
+	if len(text) != 64 {
+		return "", errors.New("invalid private key")
+	}
+	private := make([]byte, 32)
+	defer clear(private)
+	if _, err = hex.Decode(private, text); err != nil {
+		return "", errors.New("invalid private key")
+	}
+	key, err := crypto.ToECDSA(private)
+	if err != nil {
+		return "", errors.New("invalid private key")
+	}
+	defer key.D.SetInt64(0)
+	return writeWallet(path, key)
+}
+
+func writeWallet(path string, key *ecdsa.PrivateKey) (string, error) {
 	fullPath, err := filepath.Abs(path)
 	if err != nil {
 		return "", errors.New("invalid wallet configuration path")
@@ -29,13 +88,8 @@ func createWallet(path string) (string, error) {
 	if !ok || owner.Uid != uint32(os.Geteuid()) {
 		return "", errors.New("wallet configuration directory must be owned by the current user")
 	}
-	key, err := crypto.GenerateKey()
-	if err != nil {
-		return "", errors.New("wallet key generation failed")
-	}
 	private := crypto.FromECDSA(key)
 	defer clear(private)
-	defer key.D.SetInt64(0)
 	address := crypto.PubkeyToAddress(key.PublicKey).Hex()
 	file, err := os.OpenFile(fullPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -73,12 +127,19 @@ func createWallet(path string) (string, error) {
 
 func main() {
 	path := flag.String("env", ".env", "new private wallet configuration file")
+	keyFile := flag.String("import-key-file", "", "owner-only file containing an existing private key")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		_, _ = fmt.Fprintln(os.Stderr, "unexpected argument")
 		os.Exit(2)
 	}
-	address, err := createWallet(*path)
+	var address string
+	var err error
+	if *keyFile == "" {
+		address, err = createWallet(*path)
+	} else {
+		address, err = importWallet(*path, *keyFile)
+	}
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
