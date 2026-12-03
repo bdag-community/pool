@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"asicPool/internal/pool/pplns"
 	"asicPool/internal/pool/sharejournal"
 	"asicPool/internal/pool/storage"
 	"github.com/prometheus/client_golang/prometheus"
@@ -41,6 +42,7 @@ func (s *lostShareAcknowledgement) AppendAcceptedShareV1(_ context.Context, shar
 }
 
 func TestDurableShareLostCommitAcknowledgementCanRetry(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "0")
 	oldRejected := sharesRejected
 	sharesRejected = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "durable_test_rejected", Help: "test"}, []string{"reason"})
 	t.Cleanup(func() { sharesRejected = oldRejected })
@@ -65,6 +67,33 @@ func TestDurableShareLostCommitAcknowledgementCanRetry(t *testing.T) {
 	}
 	if journal.calls != 2 || !strings.Contains(writes.String(), `"result":true`) {
 		t.Fatalf("retry calls=%d response=%s", journal.calls, writes.String())
+	}
+}
+
+func TestBestEffortShareContinuesWithoutUnverifiedAllocation(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "")
+	oldAccepted, oldDiff, oldWindow := sharesAccepted, shareDiffSum, PPLNSWindow
+	sharesAccepted = prometheus.NewCounter(prometheus.CounterOpts{Name: "best_effort_test_accepted", Help: "test"})
+	shareDiffSum = prometheus.NewCounter(prometheus.CounterOpts{Name: "best_effort_test_diff", Help: "test"})
+	PPLNSWindow = pplns.NewWindow(1000)
+	t.Cleanup(func() { sharesAccepted, shareDiffSum, PPLNSWindow = oldAccepted, oldDiff, oldWindow })
+	var writes bytes.Buffer
+	journal := &lostShareAcknowledgement{}
+	coordinator := newSubmissionCoordinator(&coordinatorJournal{}, big.NewInt(1404), "node", nil)
+	coordinator.shareAccounting = &durableShareAccounting{journal: journal, target: 10, policy: sharejournal.PartialShare}
+	address := "0x1111111111111111111111111111111111111111"
+	c := &client{addr: "test", username: address, authorized: true, sessionID: "test", coordinator: coordinator, rw: bufio.NewReadWriter(bufio.NewReader(bytes.NewReader(nil)), bufio.NewWriter(&writes))}
+	job := &JobData{CreatedAt: time.Now(), SentAt: time.Now(), Difficulty: 1e-9, ParentBytes: make([]byte, 32), NetworkTarget: big.NewInt(1)}
+	rememberClientCurrentJob(c, "job-1", job)
+	req := &stratumRequest{ID: 1, Method: "mining.submit", submissionCoordinator: coordinator, Params: []json.RawMessage{json.RawMessage(`"` + address + `"`), json.RawMessage(`"job-1"`), json.RawMessage(`"00000001"`), json.RawMessage(`"00000002"`), json.RawMessage(`"00000003"`)}}
+	if err := newSubmitPipeline(c, req, time.Now()).run(); err != nil {
+		t.Fatal(err)
+	}
+	if journal.calls != 1 || !strings.Contains(writes.String(), `"result":true`) {
+		t.Fatalf("calls=%d response=%s", journal.calls, writes.String())
+	}
+	if _, total := PPLNSWindow.Snapshot(); total != 0 {
+		t.Fatalf("unverified work entered allocation window: %d", total)
 	}
 }
 

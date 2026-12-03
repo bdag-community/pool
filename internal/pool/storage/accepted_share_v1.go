@@ -21,3 +21,12 @@ func (s *PostgresStorage) AppendAcceptedShareV1(ctx context.Context, share share
 	}
 	return journal.Append(ctx, share)
 }
+
+// VerifyShareJournalCatalogV1 checks the reviewed share and discovery schema
+// before an unavailable accounting database is allowed to record new work.
+func (s *PostgresStorage) VerifyShareJournalCatalogV1(ctx context.Context) error {
+	if s == nil || s.pool == nil || ctx == nil || ctx.Err() != nil {
+		return errors.New("accepted share database unavailable")
+	}
+	return sharejournal.VerifyCatalog(ctx, s.pool)
+}

@@ -34,6 +34,19 @@ const submittedBlockMarkCleanupInterval = 30 * time.Second
 const defaultDifficultyPushLogInterval = 5 * time.Minute
 const routineSubmitLogInterval = 30 * time.Second
 const validShareLogInterval = 30 * time.Second
+
+var bestEffortUnattributedShares atomic.Uint64
+var lastBestEffortAccountingWarning atomic.Int64
+
+func recordBestEffortUnattributedShare() {
+	total := bestEffortUnattributedShares.Add(1)
+	now := time.Now().UnixNano()
+	previous := lastBestEffortAccountingWarning.Load()
+	if (previous == 0 || now-previous >= int64(30*time.Second)) && lastBestEffortAccountingWarning.CompareAndSwap(previous, now) {
+		log.Printf("[ACCOUNTING] share attribution could not be confirmed; mining continues (total=%d)", total)
+	}
+}
+
 const lowDiffShareLogInterval = 30 * time.Second
 const defaultNonCleanJobGrace = 5 * time.Second
 const defaultOrdinaryStaleShareGrace = 1200 * time.Millisecond
@@ -682,34 +695,42 @@ func (p *submitPipeline) run() error {
 		coordinator = c.coordinator
 	}
 	var discoveryShare *sharejournal.Share
+	shareAttributionAvailable := true
 	if !isLowDiff && coordinator != nil && coordinator.shareAccounting != nil {
 		work, workErr := acceptedShareWork(assignedPdiff)
 		if workErr != nil || coordinator.shareAccounting.journal == nil {
-			jobData.usedNonces.Delete(dupKey)
-			sharesRejected.WithLabelValues("accounting_unavailable").Inc()
-			sendError(c, req.ID, 20, "share accounting unavailable")
-			return nil
-		}
-		share := sharejournal.Share{ID: result, Miner: c.username, Work: work}
-		if isBlockCandidate {
-			discoveryShare = &share
-		} else {
-			persistCtx, cancel := context.WithTimeout(context.Background(), blockSubmissionPersistTimeout)
-			_, created, persistErr := coordinator.shareAccounting.journal.AppendAcceptedShareV1(persistCtx, share)
-			cancel()
-			if persistErr != nil {
-				// A retry resolves a lost commit acknowledgement by durable share ID.
+			if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") == "0" {
 				jobData.usedNonces.Delete(dupKey)
 				sharesRejected.WithLabelValues("accounting_unavailable").Inc()
-				sendError(c, req.ID, 20, "share accounting pending")
+				sendError(c, req.ID, 20, "share accounting unavailable")
 				return nil
 			}
-			if !created {
-				// The same accepted proof was already credited. Acknowledge a
-				// retry without adding its work or difficulty a second time.
-				sendSubmitAccepted(c, req.ID, header, result[:])
-				p.setLifecycle(jobData, lifecycleClassification, "accepted-share", "duplicate_durable_replay")
-				return nil
+			shareAttributionAvailable = false
+			recordBestEffortUnattributedShare()
+		} else {
+			share := sharejournal.Share{ID: result, Miner: c.username, Work: work}
+			if isBlockCandidate {
+				discoveryShare = &share
+			} else {
+				persistCtx, cancel := context.WithTimeout(context.Background(), blockSubmissionPersistTimeout)
+				_, created, persistErr := coordinator.shareAccounting.journal.AppendAcceptedShareV1(persistCtx, share)
+				cancel()
+				if persistErr != nil {
+					if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") == "0" {
+						// Strict mode permits a retry after an uncertain commit.
+						jobData.usedNonces.Delete(dupKey)
+						sharesRejected.WithLabelValues("accounting_unavailable").Inc()
+						sendError(c, req.ID, 20, "share accounting pending")
+						return nil
+					}
+					shareAttributionAvailable = false
+					recordBestEffortUnattributedShare()
+				} else if !created {
+					// A durable replay must not count work twice.
+					sendSubmitAccepted(c, req.ID, header, result[:])
+					p.setLifecycle(jobData, lifecycleClassification, "accepted-share", "duplicate_durable_replay")
+					return nil
+				}
 			}
 		}
 	}
@@ -726,7 +747,7 @@ func (p *submitPipeline) run() error {
 		diffChanged, newPdiff, _ = c.recordShareAndAdjust(now)
 
 		// Push to PPLNS Window
-		if PPLNSWindow != nil {
+		if PPLNSWindow != nil && shareAttributionAvailable {
 			if isBlockCandidate {
 				accountingSnapshot, accountingTotalWork = PPLNSWindow.PushShareAndSnapshot(c.username, assignedPdiff)
 				accountingCutCaptured = true
@@ -776,10 +797,14 @@ func (p *submitPipeline) run() error {
 	// ----------------------------------------------------------------
 	if isBlockCandidate {
 		if PPLNSWindow == nil {
-			sharesRejected.WithLabelValues("accounting_unavailable").Inc()
-			p.setLifecycle(jobData, lifecycleClassification, "rejected-local", "accounting_unavailable")
-			sendError(c, req.ID, 20, "block accounting unavailable")
-			return nil
+			if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") == "0" {
+				sharesRejected.WithLabelValues("accounting_unavailable").Inc()
+				p.setLifecycle(jobData, lifecycleClassification, "rejected-local", "accounting_unavailable")
+				sendError(c, req.ID, 20, "block accounting unavailable")
+				return nil
+			}
+			accountingCutCaptured = true
+			log.Print("[ACCOUNTING] allocation window unavailable; submitting block without a local work cut")
 		}
 		if !accountingCutCaptured {
 			// A network-valid block that is below the assigned pool difficulty is
@@ -881,6 +906,24 @@ func (p *submitPipeline) run() error {
 			log.Printf("[ACCOUNTING] accepted receipt remains pending materialization candidate=%x: %v", durable.Candidate.CandidateID, durable.AccountingErr)
 		}
 		reason := safeDecisionCodeV1(durable.Observation)
+		if durable.Unjournaled {
+			// The node response is not itself a durable receipt or allocation.
+			// An earlier accounting transaction may have committed despite a
+			// lost acknowledgement. Never report an uncertain response as accepted.
+			log.Printf("[ACCOUNTING] block attempted without confirmed durable accounting candidate=%x decision=%s", durable.Candidate.CandidateID, durable.Decision)
+			switch durable.Decision {
+			case storage.SubmitDecisionAcceptedFinal:
+				p.setLifecycle(jobData, lifecycleClassification, "accepted-block", "accepted_without_accounting")
+				sendSubmitAccepted(c, req.ID, durable.Candidate.HeaderBytes[:], durable.Candidate.ExpectedBlockHash[:])
+			case storage.SubmitDecisionRejectedFinal, storage.SubmitDecisionConflict:
+				p.setLifecycle(jobData, lifecycleClassification, "rejected-node", reason)
+				sendError(c, req.ID, 20, "block not confirmed: "+reason)
+			default:
+				p.setLifecycle(jobData, lifecycleClassification, "pending", "unaccounted_submission_unconfirmed")
+				sendError(c, req.ID, 20, "block submission unconfirmed")
+			}
+			return nil
+		}
 		switch durable.Transition.State {
 		case storage.SubmissionStateAcceptedFinal:
 			if blockSubmitOutcomes != nil {

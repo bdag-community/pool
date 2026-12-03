@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"asicPool/internal/pool/pplns"
+	"asicPool/internal/pool/sharejournal"
 	"asicPool/internal/pool/storage"
 	"asicPool/internal/pool/wallet"
 )
@@ -325,7 +326,7 @@ func Run(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(cfg.PGURL) == "" {
+	if strings.TrimSpace(cfg.PGURL) == "" && os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") == "0" {
 		return fmt.Errorf("PG_URL is required for durable submission journal")
 	}
 	// Core is the sole chain, template, readiness, validation, and submit
@@ -379,25 +380,57 @@ func Run(cfg Config) error {
 	}
 	log.Printf("Maturity Policy: Balance=%d blocks, Payout=%d blocks", cfg.BlockMaturityDepth, cfg.PayoutMaturityDepth)
 
-	// Initialize and verify the required durable submission journal before the
-	// listener or any submit-capable client can exist.
+	// An unavailable accounting database leaves mining in unallocated mode.
+	// The gate remains closed until the exact journal identity is verified.
 	var poolStorage storage.Storage
 	pg := storage.NewPostgresStorage(cfg.PGURL)
-	pg.SetBestEffortAccounting(os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0")
-	if err := pg.Connect(context.Background()); err != nil {
-		log.Printf("❌ Database Connection Failed: %v", err)
-		return err
+	bestEffort := os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0"
+	pg.SetBestEffortAccounting(bestEffort)
+	var databaseErr error
+	if strings.TrimSpace(cfg.PGURL) == "" {
+		databaseErr = errAccountingDatabaseUnavailable
+	} else if bestEffort {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		databaseErr = pg.Connect(ctx)
+		cancel()
+	} else {
+		databaseErr = pg.Connect(context.Background())
 	}
 	defer pg.Close()
-	poolStorage = pg
-	journal, ok := any(pg).(storage.SubmissionJournal)
-	if !ok {
-		return errors.New("PostgreSQL storage does not implement durable submission journal")
+	if databaseErr == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if !bestEffort {
+			cancel()
+			ctx, cancel = context.WithCancel(context.Background())
+		}
+		databaseErr = pg.VerifySubmissionJournalV1(ctx, chainID, activeSubmissionBackendID)
+		if databaseErr == nil && strings.TrimSpace(cfg.RewardIPCPath) != "" {
+			databaseErr = pg.VerifyShareJournalCatalogV1(ctx)
+		}
+		cancel()
 	}
-	if err := journal.VerifySubmissionJournalV1(context.Background(), chainID, activeSubmissionBackendID); err != nil {
-		return fmt.Errorf("durable submission journal verification failed: %w", err)
+	degradedAccounting := databaseErr != nil
+	if degradedAccounting && !bestEffort {
+		return fmt.Errorf("durable submission journal unavailable: %w", databaseErr)
 	}
-	reward, err := newRewardRuntime(cfg, pg, chainID, activeSubmissionBackendID)
+	var gate *accountingDatabaseGate
+	var journal storage.SubmissionJournal = pg
+	if degradedAccounting {
+		pg.Close()
+		gate = &accountingDatabaseGate{PostgresStorage: pg}
+		poolStorage, journal = gate, gate
+		log.Print("[ACCOUNTING] database unavailable or unverified; mining continues without confirmed attribution")
+	} else {
+		poolStorage = pg
+	}
+	var reward *rewardRuntime
+	if !degradedAccounting {
+		reward, err = newRewardRuntime(cfg, pg, chainID, activeSubmissionBackendID)
+	}
+	if errors.Is(err, errRewardEvidenceUnavailable) && os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0" {
+		log.Print("[ACCOUNTING] reward evidence unavailable; mining and share recording continue")
+		reward, err = newDeferredRewardRuntime(cfg, pg, chainID, activeSubmissionBackendID)
+	}
 	if err != nil {
 		return fmt.Errorf("durable reward startup failed: %w", err)
 	}
@@ -405,21 +438,43 @@ func Run(cfg Config) error {
 		defer reward.close()
 	}
 	startupAccounting := func() error {
-		if reward == nil {
+		if degradedAccounting {
+			return nil
+		}
+		if reward == nil && os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") == "0" {
 			return reconcileAcceptedAccountingAtStartup(context.Background(), journal)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		timeout := 60 * time.Second
+		if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0" {
+			timeout = 2 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
+		if reward == nil {
+			return reconcileAcceptedAccountingAtStartup(ctx, journal)
+		}
 		return reward.verifyAndReconcile(ctx)
 	}
-	if err := startupAccounting(); err != nil {
-		return fmt.Errorf("accepted accounting readiness failed: %w", err)
+	if err := tolerateStartupAccountingFailure("accepted accounting readiness", startupAccounting()); err != nil {
+		return err
 	}
 	if pg.UnpricedSubmissionHoldActive() {
 		log.Print("WARNING: exact duplicate discovery is qualified; all rewards still require independent work and payout verification")
 	}
-	if _, err := journal.ReclaimExpiredLeases(context.Background()); err != nil {
-		return fmt.Errorf("durable submission lease reclamation failed: %w", err)
+	if !degradedAccounting {
+		ctx, cancel := context.WithCancel(context.Background())
+		if bestEffort {
+			cancel()
+			ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+		}
+		_, err := journal.ReclaimExpiredLeases(ctx)
+		cancel()
+		if err != nil {
+			if !bestEffort {
+				return fmt.Errorf("durable submission lease reclamation failed: %w", err)
+			}
+			log.Print("[ACCOUNTING] submission lease recovery is pending; mining continues")
+		}
 	}
 	activeSubmissionJournal = journal
 	activeSubmissionChainID = new(big.Int).Set(chainID)
@@ -464,17 +519,40 @@ func Run(cfg Config) error {
 	activeSubmissionCoordinator = newSubmissionCoordinator(journal, chainID, activeSubmissionBackendID, &cfg)
 	if reward != nil {
 		activeSubmissionCoordinator.shareAccounting = reward.accounting
+	} else if degradedAccounting {
+		target := cfg.PPLNSTargetWork
+		if target <= 0 {
+			target = 1000
+		}
+		work, err := acceptedShareWork(target)
+		if err != nil {
+			close(shutdownChan)
+			return err
+		}
+		activeSubmissionCoordinator.shareAccounting = &durableShareAccounting{journal: gate, target: work, policy: sharejournal.PartialShare}
 	}
 	reconciler := newSubmissionReconciler(journal, activeSubmissionCoordinator, leaseDuration, reconcileInterval, shutdownChan)
-	if err := reconciler.reconcileOne(context.Background()); err != nil {
-		close(shutdownChan)
-		return fmt.Errorf("durable submission readiness scan failed: %w", err)
+	if !degradedAccounting {
+		ctx, cancel := context.WithCancel(context.Background())
+		if bestEffort {
+			cancel()
+			ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+		}
+		err := reconciler.reconcileOne(ctx)
+		cancel()
+		if err != nil {
+			if !bestEffort {
+				close(shutdownChan)
+				return fmt.Errorf("durable submission readiness scan failed: %w", err)
+			}
+			log.Print("[ACCOUNTING] prior submission reconciliation is pending; mining continues")
+		}
 	}
-	// The readiness scan can accept a prepared orphan. Drain and verify once
-	// more so Stratum never opens with an accepted receipt lacking its effect.
-	if err := startupAccounting(); err != nil {
+	// Recheck accounting after the submission scan. Best-effort mode keeps
+	// mining available while independent reward and payout checks remain in force.
+	if err := tolerateStartupAccountingFailure("post-reconciliation accepted accounting readiness", startupAccounting()); err != nil {
 		close(shutdownChan)
-		return fmt.Errorf("post-reconciliation accepted accounting readiness failed: %w", err)
+		return err
 	}
 	// Priming health may fetch a template. All slow financial audits, including
 	// the final post-reconciliation audit, must finish before that side effect;
@@ -483,14 +561,16 @@ func Run(cfg Config) error {
 		primeRouterNodeHealth(activeRPCRouter)
 		activeRPCRouter.publishAllMetrics()
 	}
-	reconciler.start()
 	accountingConsumer := newAcceptedAccountingConsumer(journal, reconcileInterval, shutdownChan, activeSubmissionCoordinator.metricsPublisher)
 	if reward != nil {
 		accountingConsumer.reconcileOverride = func(ctx context.Context) (storage.AcceptedAccountingReconcileResultV2, error) {
 			return pg.ReconcileAccountingWithUnpricedV1(ctx, chainID, activeSubmissionBackendID, reward.wallet)
 		}
 	}
-	accountingConsumer.start()
+	if !degradedAccounting {
+		reconciler.start()
+		accountingConsumer.start()
+	}
 
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -501,6 +581,10 @@ func Run(cfg Config) error {
 	}
 	if reward != nil {
 		reward.start()
+	}
+	var recoveryDone <-chan struct{}
+	if degradedAccounting {
+		recoveryDone = startAccountingDatabaseRecovery(cfg, pg, gate, chainID, activeSubmissionBackendID, reconciler, accountingConsumer, shutdownChan)
 	}
 
 	// Graceful Shutdown Channel
@@ -550,6 +634,9 @@ func Run(cfg Config) error {
 			// If shutdown closed the listener, we exit loop
 			select {
 			case <-shutdownChan:
+				if recoveryDone != nil {
+					<-recoveryDone
+				}
 				reconciler.wait()
 				accountingConsumer.wait()
 				return nil
