@@ -10,10 +10,12 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"asicPool/internal/pool/sharejournal"
 	"asicPool/internal/pool/storage"
 )
 
@@ -34,6 +36,7 @@ type submissionCoordinator struct {
 	legacyOnly       atomic.Bool
 	acceptedEffects  func(FrozenCandidateV1, RPCObservationV1)
 	metricsPublisher *submissionMetricsPublisherV1
+	shareAccounting  *durableShareAccounting
 }
 
 // These hooks are nil in production. They let the owned fault suite inject a
@@ -49,7 +52,10 @@ type submitCandidateResult struct {
 	Decision      storage.SubmitDecisionV1
 	Observation   storage.RPCObservationV1
 	AccountingErr error
-	Err           error
+	// Unjournaled means durable accounting was not confirmed before sending.
+	// Its RPC response is not itself a persisted receipt or an allocation.
+	Unjournaled bool
+	Err         error
 }
 
 func newSubmissionCoordinator(journal storage.SubmissionJournal, chainID *big.Int, backendID string, cfg *Config) *submissionCoordinator {
@@ -90,9 +96,13 @@ func (c *submissionCoordinator) SubmitCandidate(client *client, req *stratumRequ
 }
 
 func (c *submissionCoordinator) submitFrozenCandidate(client *client, job *JobData, header []byte, extraNonce2 []byte, sharePowHash []byte, accountingSnapshot map[string]uint64, accountingTotalWork uint64, requestID interface{}) submitCandidateResult {
+	return c.submitFrozenCandidateWithShare(client, job, header, extraNonce2, sharePowHash, accountingSnapshot, accountingTotalWork, requestID, nil)
+}
+
+func (c *submissionCoordinator) submitFrozenCandidateWithShare(client *client, job *JobData, header []byte, extraNonce2 []byte, sharePowHash []byte, accountingSnapshot map[string]uint64, accountingTotalWork uint64, requestID interface{}, discoveryShare *sharejournal.Share) submitCandidateResult {
 	result := submitCandidateResult{Decision: storage.SubmitDecisionPending}
-	if c == nil || c.journal == nil {
-		result.Err = errors.New("durable submission journal is unavailable")
+	if c == nil {
+		result.Err = errors.New("submission coordinator is unavailable")
 		return result
 	}
 	candidate, err := freezeBlockCandidateV1(job, header, extraNonce2, sharePowHash, c.chainID)
@@ -101,14 +111,35 @@ func (c *submissionCoordinator) submitFrozenCandidate(client *client, job *JobDa
 		return result
 	}
 	result.Candidate = candidate
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
-	defer cancel()
+	if c.journal == nil {
+		if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0" {
+			return c.submitWithoutAccounting(candidate)
+		}
+		result.Err = errors.New("durable submission journal is unavailable")
+		return result
+	}
+	// The configured RPC timeout applies to the network request. Candidate and
+	// attempt persistence need their own bounded budget before that request can
+	// begin; otherwise normal database latency can consume the entire RPC limit.
+	persistCtx, persistCancel := context.WithTimeout(context.Background(), blockSubmissionPersistTimeout)
+	defer persistCancel()
 	var view storage.CandidateViewV1
 	var disposition storage.PutDisposition
-	if wide, ok := c.journal.(interface {
+	if c.shareAccounting != nil {
+		if c.shareAccounting.journal == nil {
+			if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0" {
+				return c.submitWithoutAccounting(candidate)
+			}
+			result.Err = errors.New("durable share accounting is unavailable")
+			return result
+		}
+		var discovery storage.UnpricedDiscoveryV1
+		discovery, disposition, err = c.shareAccounting.journal.PutUnpricedDiscoveryV1(persistCtx, candidate, discoveryShare, c.shareAccounting.target, c.shareAccounting.policy, c.poolFeePercent)
+		view = discovery.Candidate
+	} else if wide, ok := c.journal.(interface {
 		DiscoverCandidateV2(context.Context, storage.FrozenCandidateV1, func() (storage.AcceptedAccountingIntentV2, error)) (storage.CandidateViewV1, storage.PutDisposition, error)
 	}); ok {
-		view, disposition, err = wide.DiscoverCandidateV2(ctx, candidate, func() (storage.AcceptedAccountingIntentV2, error) {
+		view, disposition, err = wide.DiscoverCandidateV2(persistCtx, candidate, func() (storage.AcceptedAccountingIntentV2, error) {
 			return buildAcceptedAccountingIntentV2(candidate, job, accountingSnapshot, accountingTotalWork, c.poolFeePercent)
 		})
 	} else {
@@ -116,6 +147,9 @@ func (c *submissionCoordinator) submitFrozenCandidate(client *client, job *JobDa
 		return result
 	}
 	if err != nil {
+		if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0" {
+			return c.submitWithoutAccounting(candidate)
+		}
 		result.Err = err
 		return result
 	}
@@ -127,13 +161,16 @@ func (c *submissionCoordinator) submitFrozenCandidate(client *client, job *JobDa
 	if view.State == storage.SubmissionStateAcceptedFinal || view.State == storage.SubmissionStateRejectedFinal {
 		result.Transition.State = view.State
 		result.Decision = decisionForFinalState(view)
-		if view.State == storage.SubmissionStateAcceptedFinal {
-			result.AccountingErr = c.applyAcceptedAccounting(ctx, candidate.CandidateID)
+		if view.State == storage.SubmissionStateAcceptedFinal && c.shareAccounting == nil {
+			result.AccountingErr = c.applyAcceptedAccounting(persistCtx, candidate.CandidateID)
 		}
 		return result
 	}
-	leased, err := c.journal.ClaimCandidate(ctx, candidate.CandidateID, c.owner, c.lease)
+	leased, err := c.journal.ClaimCandidate(persistCtx, candidate.CandidateID, c.owner, c.lease)
 	if err != nil {
+		if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0" {
+			return c.submitWithoutAccounting(candidate)
+		}
 		result.Err = err
 		return result
 	}
@@ -145,12 +182,18 @@ func (c *submissionCoordinator) submitFrozenCandidate(client *client, job *JobDa
 	if c.legacyOnly.Load() && len(leased.Candidate.LastAttemptID) == 0 {
 		method = SubmitMethod(storage.SubmitMethodLegacy)
 	}
-	prepared, err := c.journal.PrepareAttempt(ctx, leased.Lease, method)
+	prepared, err := c.journal.PrepareAttempt(persistCtx, leased.Lease, method)
 	if err != nil {
+		if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0" {
+			return c.submitWithoutAccounting(candidate)
+		}
 		result.Err = err
 		return result
 	}
-	observation, sendErr := sendPreparedAttemptV1(ctx, prepared)
+	persistCancel()
+	rpcCtx, rpcCancel := context.WithTimeout(context.Background(), c.timeout)
+	observation, sendErr := sendPreparedAttemptV1(rpcCtx, prepared)
+	rpcCancel()
 	if sendErr != nil && strictMethodNotFoundObservationV1(observation) {
 		c.legacyOnly.Store(true)
 		result.Decision = storage.SubmitDecisionMethodNotFound
@@ -170,16 +213,49 @@ func (c *submissionCoordinator) submitFrozenCandidate(client *client, job *JobDa
 	transition, err := c.journal.CompleteAttempt(completionCtx, leased.Lease, prepared.AttemptID, observation, result.Decision)
 	if err != nil {
 		recordSubmissionAttemptMetricV1("stratum", "completion_error", observation)
+		if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0" {
+			// The RPC was already sent. Keep its observed decision, but do not
+			// claim that journal completion or attribution succeeded.
+			result.Unjournaled = true
+			result.Err = sendErr
+			return result
+		}
 		result.Err = err
 		return result
 	}
 	recordSubmissionAttemptMetricV1("stratum", string(result.Decision), observation)
 	result.Transition = transition
 	if transition.FirstAccepted {
-		result.AccountingErr = c.applyAcceptedAccounting(completionCtx, candidate.CandidateID)
+		if c.shareAccounting == nil {
+			result.AccountingErr = c.applyAcceptedAccounting(completionCtx, candidate.CandidateID)
+		}
 		c.applyFirstAcceptedEffects(leased.Candidate.Candidate, observation)
 	}
 	_ = requestID
+	return result
+}
+
+// submitWithoutAccounting sends the exact frozen candidate through the same
+// chain-identity-gated RPC transport when its accounting transaction is
+// unavailable. It does not itself write an acceptance receipt or allocation;
+// an earlier transaction with an uncertain acknowledgement may still commit.
+func (c *submissionCoordinator) submitWithoutAccounting(candidate FrozenCandidateV1) submitCandidateResult {
+	result := submitCandidateResult{Candidate: candidate, Decision: storage.SubmitDecisionPending, Unjournaled: true}
+	method := SubmitMethod(storage.SubmitMethodV2)
+	if c.legacyOnly.Load() {
+		method = SubmitMethod(storage.SubmitMethodLegacy)
+	}
+	body, err := buildSubmitRequestV1(candidate, method)
+	if err != nil {
+		result.Err = err
+		return result
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	defer cancel()
+	result.Observation, result.Err = sendSubmissionRequestV1(ctx, body)
+	if result.Err == nil {
+		result.Decision = classifySubmitDecisionV1(candidate, result.Observation)
+	}
 	return result
 }
 
@@ -201,6 +277,11 @@ func sendPreparedAttemptV1(ctx context.Context, attempt PreparedAttemptV1) (RPCO
 	if sha256.Sum256(attempt.RequestBody) != attempt.RequestSHA256 {
 		return observation, errors.New("prepared attempt request SHA-256 mismatch")
 	}
+	return sendSubmissionRequestV1(ctx, attempt.RequestBody)
+}
+
+func sendSubmissionRequestV1(ctx context.Context, bodyBytes []byte) (RPCObservationV1, error) {
+	var observation RPCObservationV1
 	backend := legacyRPCBackend()
 	if activeRPCRouter != nil {
 		backend = activeRPCRouter.selectedBackend()
@@ -215,7 +296,7 @@ func sendPreparedAttemptV1(ctx context.Context, attempt PreparedAttemptV1) (RPCO
 			return observation, fmt.Errorf("submit blocked: %s", reason)
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, backend.url, bytes.NewReader(attempt.RequestBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, backend.url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return observation, err
 	}

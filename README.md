@@ -115,6 +115,20 @@ then disconnect before `mining.authorize`. Set it true only for explicit lab
 diagnostics against firmware that has proven it needs server-first recovery, and
 soak-test before any mining deployment.
 
+### Accounting availability
+
+Best-effort accounting is enabled by default. When the pool is running and a
+share or block cannot be durably attributed, mining can continue. The fallback
+does not itself create a miner credit; an accounting transaction whose
+acknowledgement was lost may still complete. Any unallocated reward remains in
+the pool wallet, and previously recorded credits are preserved. The pool
+still checks the node's chain identity and does not report an uncertain block
+response as confirmed.
+
+Operators who prefer strict accounting checks can set
+`POOL_ACCOUNTING_BEST_EFFORT=0`. Best-effort mode does not establish that a
+node is synchronized, verify payouts, or repair the database.
+
 ### 3. Run the Pool
 
 ```bash

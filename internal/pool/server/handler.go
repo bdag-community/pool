@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"asicPool/internal/pool/sharejournal"
 	"asicPool/internal/pool/storage"
 )
 
@@ -33,6 +35,19 @@ const submittedBlockMarkCleanupInterval = 30 * time.Second
 const defaultDifficultyPushLogInterval = 5 * time.Minute
 const routineSubmitLogInterval = 30 * time.Second
 const validShareLogInterval = 30 * time.Second
+
+var bestEffortUnattributedShares atomic.Uint64
+var lastBestEffortAccountingWarning atomic.Int64
+
+func recordBestEffortUnattributedShare() {
+	total := bestEffortUnattributedShares.Add(1)
+	now := time.Now().UnixNano()
+	previous := lastBestEffortAccountingWarning.Load()
+	if (previous == 0 || now-previous >= int64(30*time.Second)) && lastBestEffortAccountingWarning.CompareAndSwap(previous, now) {
+		log.Printf("[ACCOUNTING] share attribution could not be confirmed; mining continues (total=%d)", total)
+	}
+}
+
 const lowDiffShareLogInterval = 30 * time.Second
 const defaultNonCleanJobGrace = 5 * time.Second
 const defaultOrdinaryStaleShareGrace = 1200 * time.Millisecond
@@ -328,31 +343,79 @@ func validateUser(username string) (bool, string) {
 	if !evmAddressPattern.MatchString(address) {
 		return false, "username should be a valid evm address"
 	}
+	if strings.TrimLeft(address[2:], "0") == "" {
+		return false, "zero address cannot receive pool payouts"
+	}
 
 	return true, ""
 }
 
+// A producer may authorize with an address, address.worker, or a worker name
+// without an address. Invalid address-like inputs must not silently redirect
+// work to the pool wallet.
+func producerSuppliedAddress(username string) (string, bool, error) {
+	name := strings.TrimSpace(username)
+	address := strings.TrimSpace(strings.SplitN(name, ".", 2)[0])
+	if ok, _ := validateUser(address); ok {
+		return address, true, nil
+	}
+	if strings.HasPrefix(strings.ToLower(address), "0x") {
+		_, reason := validateUser(address)
+		return "", false, errors.New(reason)
+	}
+	if len(address) == 40 {
+		if _, err := hex.DecodeString(address); err == nil {
+			return "", false, errors.New("payout address must start with 0x")
+		}
+	}
+	return "", false, nil
+}
+
+func producerPayoutAddress(username string) (string, error) {
+	address, supplied, err := producerSuppliedAddress(username)
+	if err != nil || supplied {
+		return address, err
+	}
+	_, pool, err := configuredPoolCoinbaseAddress()
+	if err != nil {
+		return "", errors.New("pool payout address is unavailable")
+	}
+	return pool, nil
+}
+
+func validateSubmittedProducer(worker, authorizedAddress string) error {
+	address, supplied, err := producerSuppliedAddress(worker)
+	if err != nil {
+		return err
+	}
+	if supplied && !strings.EqualFold(address, authorizedAddress) {
+		return errors.New("reconnect and authorize the payout address")
+	}
+	return nil
+}
+
 func handleAuthorize(c *client, req *stratumRequest) {
 	params := rawParamsToStrings(req.Params)
-	if len(params) < 1 {
-		sendError(c, req.ID, 24, "missing parameters")
-		return
+	username := ""
+	if len(params) > 0 {
+		username = params[0]
 	}
-	username := params[0] // logic: user.worker
-
-	ok, errMsg := validateUser(username)
-	if !ok {
+	address, err := producerPayoutAddress(username)
+	if err != nil {
 		authorizationsTotal.WithLabelValues("failure").Inc()
-		sendError(c, req.ID, 24, errMsg)
-		log.Printf("❌ [%s] authorize failed (bad user: %s) -- %s", c.addr, username, errMsg)
+		sendError(c, req.ID, 24, err.Error())
+		log.Printf("❌ [%s] authorize failed (bad user: %s) -- %s", c.addr, username, err.Error())
 		return
 	}
 
+	bound, accepted := bindAuthorizedWorker(c, address)
+	if !accepted {
+		authorizationsTotal.WithLabelValues("failure").Inc()
+		sendError(c, req.ID, 24, "reconnect to change payout address")
+		return
+	}
+	username = bound
 	authorizationsTotal.WithLabelValues("success").Inc()
-	c.mu.Lock()
-	c.username = username
-	c.authorized = true
-	c.mu.Unlock()
 
 	// Track Miner in DB
 	if c.storage != nil {
@@ -373,6 +436,19 @@ func handleAuthorize(c *client, req *stratumRequest) {
 	sendResult(c, req.ID, true)
 	log.Printf("✅ [%s] authorize accepted user=%s", c.addr, username)
 	resendCurrentJobIfReady(c)
+}
+
+// A connection's jobs and in-flight shares must retain the payout identity
+// that was authorized for that connection. A new identity requires a reconnect.
+func bindAuthorizedWorker(c *client, username string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.authorized {
+		return c.username, strings.EqualFold(c.username, username)
+	}
+	c.username = username
+	c.authorized = true
+	return username, true
 }
 
 func resendCurrentJobIfReady(c *client) {
@@ -445,6 +521,14 @@ func (p *submitPipeline) run() error {
 	}
 
 	worker, jobid, extranonce2, ntime, nonce := submitParams.worker, submitParams.jobID, submitParams.extranonce2, submitParams.ntime, submitParams.nonce
+	c.mu.Lock()
+	authorizedAddress := c.username
+	c.mu.Unlock()
+	if err := validateSubmittedProducer(worker, authorizedAddress); err != nil {
+		p.setLifecycle(nil, submitLifecycleNoJob, "rejected", "invalid_payout_identity")
+		sendError(c, req.ID, 24, err.Error())
+		return nil
+	}
 	logRoutineSubmit(c, worker, jobid, extranonce2, ntime, nonce)
 	submittedJobID := jobid
 
@@ -657,6 +741,50 @@ func (p *submitPipeline) run() error {
 	// Variables to capture recordShareAndAdjust results
 	var diffChanged bool
 	var newPdiff float64
+	coordinator := req.submissionCoordinator
+	if coordinator == nil {
+		coordinator = c.coordinator
+	}
+	var discoveryShare *sharejournal.Share
+	shareAttributionAvailable := true
+	if !isLowDiff && coordinator != nil && coordinator.shareAccounting != nil {
+		work, workErr := acceptedShareWork(assignedPdiff)
+		if workErr != nil || coordinator.shareAccounting.journal == nil {
+			if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") == "0" {
+				jobData.usedNonces.Delete(dupKey)
+				sharesRejected.WithLabelValues("accounting_unavailable").Inc()
+				sendError(c, req.ID, 20, "share accounting unavailable")
+				return nil
+			}
+			shareAttributionAvailable = false
+			recordBestEffortUnattributedShare()
+		} else {
+			share := sharejournal.Share{ID: result, Miner: c.username, Work: work}
+			if isBlockCandidate {
+				discoveryShare = &share
+			} else {
+				persistCtx, cancel := context.WithTimeout(context.Background(), blockSubmissionPersistTimeout)
+				_, created, persistErr := coordinator.shareAccounting.journal.AppendAcceptedShareV1(persistCtx, share)
+				cancel()
+				if persistErr != nil {
+					if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") == "0" {
+						// Strict mode permits a retry after an uncertain commit.
+						jobData.usedNonces.Delete(dupKey)
+						sharesRejected.WithLabelValues("accounting_unavailable").Inc()
+						sendError(c, req.ID, 20, "share accounting pending")
+						return nil
+					}
+					shareAttributionAvailable = false
+					recordBestEffortUnattributedShare()
+				} else if !created {
+					// A durable replay must not count work twice.
+					sendSubmitAccepted(c, req.ID, header, result[:])
+					p.setLifecycle(jobData, lifecycleClassification, "accepted-share", "duplicate_durable_replay")
+					return nil
+				}
+			}
+		}
+	}
 
 	// ----------------------------------------------------------------
 	// 2) PUSH TO PPLNS (If valid share)
@@ -670,7 +798,7 @@ func (p *submitPipeline) run() error {
 		diffChanged, newPdiff, _ = c.recordShareAndAdjust(now)
 
 		// Push to PPLNS Window
-		if PPLNSWindow != nil {
+		if PPLNSWindow != nil && shareAttributionAvailable {
 			if isBlockCandidate {
 				accountingSnapshot, accountingTotalWork = PPLNSWindow.PushShareAndSnapshot(c.username, assignedPdiff)
 				accountingCutCaptured = true
@@ -720,10 +848,14 @@ func (p *submitPipeline) run() error {
 	// ----------------------------------------------------------------
 	if isBlockCandidate {
 		if PPLNSWindow == nil {
-			sharesRejected.WithLabelValues("accounting_unavailable").Inc()
-			p.setLifecycle(jobData, lifecycleClassification, "rejected-local", "accounting_unavailable")
-			sendError(c, req.ID, 20, "block accounting unavailable")
-			return nil
+			if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") == "0" {
+				sharesRejected.WithLabelValues("accounting_unavailable").Inc()
+				p.setLifecycle(jobData, lifecycleClassification, "rejected-local", "accounting_unavailable")
+				sendError(c, req.ID, 20, "block accounting unavailable")
+				return nil
+			}
+			accountingCutCaptured = true
+			log.Print("[ACCOUNTING] allocation window unavailable; submitting block without a local work cut")
 		}
 		if !accountingCutCaptured {
 			// A network-valid block that is below the assigned pool difficulty is
@@ -806,19 +938,18 @@ func (p *submitPipeline) run() error {
 		// result/hashInt were already computed from this exact header above.
 		// Re-running scrypt here doubles block-candidate hashing latency.
 
-		coordinator := req.submissionCoordinator
 		if coordinator == nil {
-			coordinator = c.coordinator
-			if coordinator == nil {
-				sendError(c, req.ID, 20, "block submission pending reconciliation")
-				return nil
-			}
+			sendError(c, req.ID, 20, "block submission pending reconciliation")
+			return nil
 		}
-		durable := coordinator.submitFrozenCandidate(c, jobData, full, en2Bytes, result[:], accountingSnapshot, accountingTotalWork, req.ID)
+		durable := coordinator.submitFrozenCandidateWithShare(c, jobData, full, en2Bytes, result[:], accountingSnapshot, accountingTotalWork, req.ID, discoveryShare)
 		if durable.Disposition == storage.PutDispositionInserted && blocksFound != nil {
 			blocksFound.Inc()
 		}
 		if durable.Err != nil {
+			if coordinator.shareAccounting != nil {
+				jobData.usedNonces.Delete(dupKey)
+			}
 			durable.Decision = storage.SubmitDecisionPending
 			log.Printf("[SUBMIT] durable candidate finalization unavailable hash=%s: %v", blockKey, durable.Err)
 		}
@@ -826,6 +957,24 @@ func (p *submitPipeline) run() error {
 			log.Printf("[ACCOUNTING] accepted receipt remains pending materialization candidate=%x: %v", durable.Candidate.CandidateID, durable.AccountingErr)
 		}
 		reason := safeDecisionCodeV1(durable.Observation)
+		if durable.Unjournaled {
+			// The node response is not itself a durable receipt or allocation.
+			// An earlier accounting transaction may have committed despite a
+			// lost acknowledgement. Never report an uncertain response as accepted.
+			log.Printf("[ACCOUNTING] block attempted without confirmed durable accounting candidate=%x decision=%s", durable.Candidate.CandidateID, durable.Decision)
+			switch durable.Decision {
+			case storage.SubmitDecisionAcceptedFinal:
+				p.setLifecycle(jobData, lifecycleClassification, "accepted-block", "accepted_without_accounting")
+				sendSubmitAccepted(c, req.ID, durable.Candidate.HeaderBytes[:], durable.Candidate.ExpectedBlockHash[:])
+			case storage.SubmitDecisionRejectedFinal, storage.SubmitDecisionConflict:
+				p.setLifecycle(jobData, lifecycleClassification, "rejected-node", reason)
+				sendError(c, req.ID, 20, "block not confirmed: "+reason)
+			default:
+				p.setLifecycle(jobData, lifecycleClassification, "pending", "unaccounted_submission_unconfirmed")
+				sendError(c, req.ID, 20, "block submission unconfirmed")
+			}
+			return nil
+		}
 		switch durable.Transition.State {
 		case storage.SubmissionStateAcceptedFinal:
 			if blockSubmitOutcomes != nil {

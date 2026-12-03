@@ -29,6 +29,7 @@ type coordinatorJournal struct {
 	view              CandidateViewV1
 	haveCandidate     bool
 	prepareErr        error
+	completeErr       error
 	putErr            error
 	prepared          []PreparedAttemptV1
 	completed         []SubmitDecisionV1
@@ -234,6 +235,9 @@ func (j *coordinatorJournal) PrepareAttempt(_ context.Context, lease LeaseV1, me
 func (j *coordinatorJournal) CompleteAttempt(_ context.Context, lease LeaseV1, attemptID [16]byte, _ RPCObservationV1, decision SubmitDecisionV1) (TransitionResultV1, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.completeErr != nil {
+		return TransitionResultV1{}, j.completeErr
+	}
 	if j.view.State != storage.SubmissionStateInFlight || lease.Token != [32]byte{1} {
 		return TransitionResultV1{CandidateID: lease.CandidateID, AttemptID: attemptID, State: j.view.State}, nil
 	}
@@ -355,6 +359,7 @@ func TestSubmissionCoordinatorCommitsPreparedIntentBeforeHTTP(t *testing.T) {
 }
 
 func TestSubmissionCoordinatorPreparationFailureMakesNoHTTPCall(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "0")
 	ensureSubmissionTestMetrics()
 	job, header, extra, _ := testSubmissionJob()
 	httpCalls := 0
@@ -372,6 +377,7 @@ func TestSubmissionCoordinatorPreparationFailureMakesNoHTTPCall(t *testing.T) {
 }
 
 func TestSubmissionCoordinatorCandidateIntentPersistenceFailureMakesNoHTTPCall(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "0")
 	ensureSubmissionTestMetrics()
 	job, header, extra, _ := testSubmissionJob()
 	httpCalls := 0
@@ -463,5 +469,166 @@ func ioReadAll(r interface{ Read([]byte) (int, error) }) ([]byte, error) {
 func ensureSubmissionTestMetrics() {
 	if blocksSubmittedTotal == nil {
 		blocksSubmittedTotal = prometheus.NewCounter(prometheus.CounterOpts{Name: "pool_submission_test_total", Help: "test submissions"})
+	}
+}
+
+func TestBestEffortSubmitsExactBlockWithoutAccounting(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "")
+	ensureSubmissionTestMetrics()
+	job, header, extra, share := testSubmissionJob()
+	candidate, err := freezeBlockCandidateV1(job, header, extra, share, big.NewInt(1404))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requestSeen []byte
+	response := `{"jsonrpc":"2.0","id":1,"result":{"accepted":true,"final":true,"retryable":false,"code":"accepted","message":"ok","block_hash":"` + hexDigest(candidate.ExpectedBlockHash[:]) + `","height":7,"template_seq":9}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestSeen, _ = ioReadAll(r.Body)
+		_, _ = w.Write([]byte(response))
+	}))
+	defer server.Close()
+	oldRouter := activeRPCRouter
+	activeRPCRouter = &rpcRouter{backend: &rpcBackend{url: server.URL, submitClient: server.Client()}}
+	t.Cleanup(func() { activeRPCRouter = oldRouter })
+	coordinator := newSubmissionCoordinator(nil, big.NewInt(1404), "node", nil)
+	result := coordinator.submitFrozenCandidate(&client{}, job, header, extra, share, nil, 0, 1)
+	want, err := buildSubmitRequestV1(candidate, storage.SubmitMethodV2)
+	if err != nil || !bytes.Equal(requestSeen, want) {
+		t.Fatalf("request differs from frozen candidate: %v", err)
+	}
+	if result.Err != nil || !result.Unjournaled || result.Decision != storage.SubmitDecisionAcceptedFinal {
+		t.Fatalf("result = %+v", result)
+	}
+	if result.Transition.State != "" || result.Transition.FirstAccepted {
+		t.Fatal("unjournaled response must not invent a durable acceptance")
+	}
+}
+
+func TestStrictModeDoesNotSubmitWithoutJournal(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "0")
+	job, header, extra, share := testSubmissionJob()
+	coordinator := newSubmissionCoordinator(nil, big.NewInt(1404), "node", nil)
+	result := coordinator.submitFrozenCandidate(&client{}, job, header, extra, share, nil, 0, 1)
+	if result.Err == nil || result.Unjournaled {
+		t.Fatalf("strict mode result = %+v", result)
+	}
+}
+
+func TestBestEffortSubmitsAfterJournalPreparationFailure(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "")
+	ensureSubmissionTestMetrics()
+	job, header, extra, share := testSubmissionJob()
+	candidate, err := freezeBlockCandidateV1(job, header, extra, share, big.NewInt(1404))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requestSeen []byte
+	response := `{"jsonrpc":"2.0","id":1,"result":{"accepted":true,"final":true,"retryable":false,"code":"accepted","message":"ok","block_hash":"` + hexDigest(candidate.ExpectedBlockHash[:]) + `","height":7,"template_seq":9}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestSeen, _ = ioReadAll(r.Body)
+		_, _ = w.Write([]byte(response))
+	}))
+	defer server.Close()
+	oldRouter := activeRPCRouter
+	activeRPCRouter = &rpcRouter{backend: &rpcBackend{url: server.URL, submitClient: server.Client()}}
+	t.Cleanup(func() { activeRPCRouter = oldRouter })
+	journal := &coordinatorJournal{prepareErr: errors.New("accounting database unavailable")}
+	coordinator := newSubmissionCoordinator(journal, big.NewInt(1404), "node", nil)
+	result := coordinator.submitFrozenCandidate(&client{}, job, header, extra, share, map[string]uint64{"miner": 10}, 10, 1)
+	want, err := buildSubmitRequestV1(candidate, storage.SubmitMethodV2)
+	if err != nil || !bytes.Equal(requestSeen, want) {
+		t.Fatalf("request differs from frozen candidate: %v", err)
+	}
+	if result.Err != nil || !result.Unjournaled || result.Decision != storage.SubmitDecisionAcceptedFinal || result.Transition.State != "" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestBestEffortSubmitsAfterAccountingIntentFailure(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "")
+	ensureSubmissionTestMetrics()
+	job, header, extra, share := testSubmissionJob()
+	candidate, err := freezeBlockCandidateV1(job, header, extra, share, big.NewInt(1404))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requestSeen []byte
+	response := `{"jsonrpc":"2.0","id":1,"result":{"accepted":true,"final":true,"retryable":false,"code":"accepted","message":"ok","block_hash":"` + hexDigest(candidate.ExpectedBlockHash[:]) + `","height":7,"template_seq":9}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestSeen, _ = ioReadAll(r.Body)
+		_, _ = w.Write([]byte(response))
+	}))
+	defer server.Close()
+	oldRouter := activeRPCRouter
+	activeRPCRouter = &rpcRouter{backend: &rpcBackend{url: server.URL, submitClient: server.Client()}}
+	t.Cleanup(func() { activeRPCRouter = oldRouter })
+	journal := &coordinatorJournal{putErr: errors.New("accounting unavailable")}
+	coordinator := newSubmissionCoordinator(journal, big.NewInt(1404), "node", nil)
+	result := coordinator.submitFrozenCandidate(&client{}, job, header, extra, share, map[string]uint64{"miner": 10}, 10, 1)
+	want, err := buildSubmitRequestV1(candidate, storage.SubmitMethodV2)
+	if err != nil || !bytes.Equal(requestSeen, want) {
+		t.Fatalf("request differs from frozen candidate: %v", err)
+	}
+	if result.Err != nil || !result.Unjournaled || result.Decision != storage.SubmitDecisionAcceptedFinal || result.Transition.State != "" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestBestEffortPreservesObservedAcceptanceOnJournalCompletionFailure(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "")
+	ensureSubmissionTestMetrics()
+	job, header, extra, share := testSubmissionJob()
+	candidate, err := freezeBlockCandidateV1(job, header, extra, share, big.NewInt(1404))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := `{"jsonrpc":"2.0","id":1,"result":{"accepted":true,"final":true,"retryable":false,"code":"accepted","message":"ok","block_hash":"` + hexDigest(candidate.ExpectedBlockHash[:]) + `","height":7,"template_seq":9}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(response)) }))
+	defer server.Close()
+	oldRouter := activeRPCRouter
+	activeRPCRouter = &rpcRouter{backend: &rpcBackend{url: server.URL, submitClient: server.Client()}}
+	t.Cleanup(func() { activeRPCRouter = oldRouter })
+	journal := &coordinatorJournal{completeErr: errors.New("accounting database unavailable")}
+	coordinator := newSubmissionCoordinator(journal, big.NewInt(1404), "node", nil)
+	result := coordinator.submitFrozenCandidate(&client{}, job, header, extra, share, map[string]uint64{"miner": 10}, 10, 1)
+	if result.Err != nil || !result.Unjournaled || result.Decision != storage.SubmitDecisionAcceptedFinal || result.Transition.State != "" {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(journal.completed) != 0 {
+		t.Fatal("failed completion must not appear as a durable receipt")
+	}
+}
+
+func TestBestEffortDoesNotAcceptMismatchedBlockHash(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "")
+	ensureSubmissionTestMetrics()
+	job, header, extra, share := testSubmissionJob()
+	response := `{"jsonrpc":"2.0","id":1,"result":{"accepted":true,"final":true,"retryable":false,"code":"accepted","message":"ok","block_hash":"0x0000000000000000000000000000000000000000000000000000000000000000","height":7,"template_seq":9}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(response)) }))
+	defer server.Close()
+	oldRouter := activeRPCRouter
+	activeRPCRouter = &rpcRouter{backend: &rpcBackend{url: server.URL, submitClient: server.Client()}}
+	t.Cleanup(func() { activeRPCRouter = oldRouter })
+	coordinator := newSubmissionCoordinator(nil, big.NewInt(1404), "node", nil)
+	result := coordinator.submitFrozenCandidate(&client{}, job, header, extra, share, nil, 0, 1)
+	if result.Err != nil || !result.Unjournaled || result.Decision != storage.SubmitDecisionConflict || result.Transition.State != "" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestBestEffortDoesNotBypassChainIdentity(t *testing.T) {
+	t.Setenv("POOL_ACCOUNTING_BEST_EFFORT", "")
+	ensureSubmissionTestMetrics()
+	job, header, extra, share := testSubmissionJob()
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
+	defer server.Close()
+	oldRouter := activeRPCRouter
+	activeRPCRouter = &rpcRouter{backend: &rpcBackend{url: server.URL, submitClient: server.Client()}, chainIdentityEnforced: true}
+	t.Cleanup(func() { activeRPCRouter = oldRouter })
+	coordinator := newSubmissionCoordinator(nil, big.NewInt(1404), "node", nil)
+	result := coordinator.submitFrozenCandidate(&client{}, job, header, extra, share, nil, 0, 1)
+	if requests != 0 || result.Err == nil || result.Decision != storage.SubmitDecisionPending {
+		t.Fatalf("unverified chain must block submit: requests=%d result=%+v", requests, result)
 	}
 }
