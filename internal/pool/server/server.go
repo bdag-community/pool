@@ -120,6 +120,8 @@ type Config struct {
 	SubmitBlockHeaderV2Enabled                   bool
 	SubmitDebugResultEnabled                     bool
 	WalletRPCURL                                 string // EVM RPC for Payouts
+	RewardIPCPath                                string // owner-only node reward socket
+	RewardEVMRPCURL                              string // EVM RPC for canonical reward checks
 	RPCUser                                      string
 	RPCPassword                                  string
 	PPLNSTargetWork                              float64
@@ -188,6 +190,7 @@ type JobData struct {
 	// an accepted block or stale parent.
 	InvalidationEpoch        uint64
 	BackendInvalidationEpoch uint64
+	graceStarts              jobGraceStarts
 	TemplateKey              string
 	Clean                    bool
 	SentAt                   time.Time
@@ -352,6 +355,9 @@ func Run(cfg Config) error {
 	InitMetrics(poolID)
 	publishBlockTimingControllerRuntime()
 
+	if err := rejectUnjournaledPayout(cfg); err != nil {
+		return err
+	}
 	if err := configurePoolCoinbaseAddress(cfg); err != nil {
 		return err
 	}
@@ -378,6 +384,7 @@ func Run(cfg Config) error {
 	// listener or any submit-capable client can exist.
 	var poolStorage storage.Storage
 	pg := storage.NewPostgresStorage(cfg.PGURL)
+	pg.SetBestEffortAccounting(os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0")
 	if err := pg.Connect(context.Background()); err != nil {
 		log.Printf("❌ Database Connection Failed: %v", err)
 		return err
@@ -391,8 +398,31 @@ func Run(cfg Config) error {
 	if err := journal.VerifySubmissionJournalV1(context.Background(), chainID, activeSubmissionBackendID); err != nil {
 		return fmt.Errorf("durable submission journal verification failed: %w", err)
 	}
-	if err := reconcileAcceptedAccountingAtStartup(context.Background(), journal); err != nil {
+	reward, err := newRewardRuntime(cfg, pg, chainID, activeSubmissionBackendID)
+	if err != nil {
+		return fmt.Errorf("durable reward startup failed: %w", err)
+	}
+	if reward != nil {
+		defer reward.close()
+	}
+	startupAccounting := func() error {
+		if reward == nil {
+			if os.Getenv("POOL_ACCOUNTING_BEST_EFFORT") != "0" {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				return pg.VerifyAccountingCatalogForMining(ctx)
+			}
+			return reconcileAcceptedAccountingAtStartup(context.Background(), journal)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		return reward.verifyAndReconcile(ctx)
+	}
+	if err := startupAccounting(); err != nil {
 		return fmt.Errorf("accepted accounting readiness failed: %w", err)
+	}
+	if pg.UnpricedSubmissionHoldActive() {
+		log.Print("WARNING: exact duplicate discovery is qualified; all rewards still require independent work and payout verification")
 	}
 	if _, err := journal.ReclaimExpiredLeases(context.Background()); err != nil {
 		return fmt.Errorf("durable submission lease reclamation failed: %w", err)
@@ -429,11 +459,18 @@ func Run(cfg Config) error {
 			log.Println("✅ Wallet Client Connected (Local Signing)")
 		}
 	} else {
-		log.Println("⚠️ Wallet RPC or Private Key missing. Payouts will NOT be processed.")
+		if reward != nil {
+			log.Println("Pool rewards use the separate wallet-scoped payment worker.")
+		} else {
+			log.Println("⚠️ Wallet RPC or Private Key missing. Payouts will NOT be processed.")
+		}
 	}
 
 	shutdownChan := make(chan struct{})
 	activeSubmissionCoordinator = newSubmissionCoordinator(journal, chainID, activeSubmissionBackendID, &cfg)
+	if reward != nil {
+		activeSubmissionCoordinator.shareAccounting = reward.accounting
+	}
 	reconciler := newSubmissionReconciler(journal, activeSubmissionCoordinator, leaseDuration, reconcileInterval, shutdownChan)
 	if err := reconciler.reconcileOne(context.Background()); err != nil {
 		close(shutdownChan)
@@ -441,7 +478,7 @@ func Run(cfg Config) error {
 	}
 	// The readiness scan can accept a prepared orphan. Drain and verify once
 	// more so Stratum never opens with an accepted receipt lacking its effect.
-	if err := reconcileAcceptedAccountingAtStartup(context.Background(), journal); err != nil {
+	if err := startupAccounting(); err != nil {
 		close(shutdownChan)
 		return fmt.Errorf("post-reconciliation accepted accounting readiness failed: %w", err)
 	}
@@ -454,6 +491,11 @@ func Run(cfg Config) error {
 	}
 	reconciler.start()
 	accountingConsumer := newAcceptedAccountingConsumer(journal, reconcileInterval, shutdownChan, activeSubmissionCoordinator.metricsPublisher)
+	if reward != nil {
+		accountingConsumer.reconcileOverride = func(ctx context.Context) (storage.AcceptedAccountingReconcileResultV2, error) {
+			return pg.ReconcileAccountingWithUnpricedV1(ctx, chainID, activeSubmissionBackendID, reward.wallet)
+		}
+	}
 	accountingConsumer.start()
 
 	ln, err := net.Listen("tcp", listenAddr)
@@ -462,6 +504,9 @@ func Run(cfg Config) error {
 		reconciler.wait()
 		accountingConsumer.wait()
 		return err
+	}
+	if reward != nil {
+		reward.start()
 	}
 
 	// Graceful Shutdown Channel

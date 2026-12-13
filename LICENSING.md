@@ -1,5 +1,6 @@
 # Licensing
 
-The team's original work is licensed under GPL-3.0-or-later; see LICENSE.
-Third-party components retain their original copyrights and license terms.
-The community release includes the corresponding dependency source and notices.
+Project-original code is licensed under GPL-3.0-or-later; see LICENSE.
+Copyright remains with the respective contributors. Third-party code and
+assets retain their original copyright notices and license terms. Distribution
+notices and corresponding source are provided with the community release.

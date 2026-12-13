@@ -1,7 +1,7 @@
 # Go dependency notices
 
-These notices were collected for the community stack release that includes the
-pool. See `go.mod` and `go.sum` for the dependency versions on this branch.
+The following module versions occur in the candidate release binaries.
+Their original license or notice texts are retained alongside this file.
 
 | Module | Notice |
 | --- | --- |

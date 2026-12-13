@@ -345,11 +345,6 @@ func TestCanAcceptRetainedJobRejectsDifferentInvalidOrExpired(t *testing.T) {
 }
 
 func TestCanAcceptStaleOrdinaryShareWithinInvalidationGrace(t *testing.T) {
-	previousInvalidation := lastJobInvalidationUnixNano.Load()
-	t.Cleanup(func() {
-		lastJobInvalidationUnixNano.Store(previousInvalidation)
-	})
-
 	now := time.Unix(100, 0)
 	job := &JobData{
 		CreatedAt: now.Add(-2 * time.Second),
