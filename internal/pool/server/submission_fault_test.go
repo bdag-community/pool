@@ -318,7 +318,9 @@ func btoiServer(value bool) int {
 
 var serverDatabaseCounter atomic.Uint64
 
-func serverTestJournal(t *testing.T) (storage.SubmissionJournal, string) {
+// Storage tests reset their own schema. Each server test needs a separate
+// database, including restart tests whose children must share that database.
+func serverTestDatabaseURL(t *testing.T) string {
 	t.Helper()
 	baseURL := strings.TrimSpace(os.Getenv("POOL_SUBMISSION_JOURNAL_TEST_DATABASE_URL"))
 	u, err := url.Parse(baseURL)
@@ -364,8 +366,14 @@ func serverTestJournal(t *testing.T) (storage.SubmissionJournal, string) {
 			t.Errorf("disposable database %q still exists", databaseName)
 		}
 	})
+	return journalURL
+}
+
+func serverTestJournal(t *testing.T) (storage.SubmissionJournal, string) {
+	t.Helper()
+	journalURL := serverTestDatabaseURL(t)
 	ctx := context.Background()
-	admin, err = pgxpool.New(ctx, journalURL)
+	admin, err := pgxpool.New(ctx, journalURL)
 	if err != nil {
 		t.Fatal(err)
 	}

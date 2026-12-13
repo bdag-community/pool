@@ -1,7 +1,7 @@
 // Command poolworker supervises the mining-pool process.
 //
 // It is the pool's counterpart to blockdag-corechain's nodeworker: it runs as
-// PID 1 with mining-pool as its child, gates startup on the node's own health,
+// PID 1 with mining-pool as its child, starts the persistent listener independently of node sync,
 // probes the running pool, and restarts it when it wedges.
 //
 // It replaces the watchdog's pool-start lease and pool restarts. Both lived
@@ -14,6 +14,7 @@ import (
 	"asicPool/internal/buildinfo"
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -34,7 +35,7 @@ func main() {
 		metricsAddr = flag.String("pool-metrics-addr", envOr("METRICS_ADDR", ":9090"), "pool metrics/health listen address")
 		stratumAddr = flag.String("pool-bind-addr", envOr("POOL_BIND_ADDR", ":3334"), "pool stratum listen address")
 
-		startGateTimeout   = flag.Duration("start-gate-timeout", 0, "how long to wait for the node to become mineable before giving up (0 waits indefinitely)")
+		startGateTimeout   = flag.Duration("start-gate-timeout", 0, "optional legacy wait before binding Stratum (0 starts the pool immediately)")
 		probeInterval      = flag.Duration("probe-interval", 10*time.Second, "interval between health probes")
 		rpcTimeout         = flag.Duration("rpc-timeout", 5*time.Second, "timeout for a single node or pool HTTP call")
 		dialTimeout        = flag.Duration("dial-timeout", 3*time.Second, "timeout for the stratum TCP probe")
@@ -83,7 +84,10 @@ func main() {
 		},
 	}
 
-	if err := sup.awaitNodeReady(ctx, *startGateTimeout); err != nil {
+	// The serving process validates upstream identity and holds templates and
+	// submissions while Core is not ready. Do not turn sync lag into a missing
+	// Stratum port. Explicit positive timeouts retain the legacy opt-in behavior.
+	if err := awaitOptionalNodeReady(ctx, *startGateTimeout, sup.awaitNodeReady); err != nil {
 		log.Printf("[poolworker] not starting pool: %v", err)
 		os.Exit(1)
 	}
@@ -112,4 +116,14 @@ func envOr(key, fallback string) string {
 
 func splitArgs(raw string) []string {
 	return strings.Fields(raw)
+}
+
+func awaitOptionalNodeReady(ctx context.Context, timeout time.Duration, wait func(context.Context, time.Duration) error) error {
+	if timeout < 0 {
+		return fmt.Errorf("negative start gate timeout")
+	}
+	if timeout == 0 {
+		return ctx.Err()
+	}
+	return wait(ctx, timeout)
 }

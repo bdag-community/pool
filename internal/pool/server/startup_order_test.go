@@ -25,7 +25,7 @@ func TestStartupHealthPrimeFollowsFinalAccountingAudit(t *testing.T) {
 	if run == nil {
 		t.Fatal("Run missing")
 	}
-	var finalAudit, prime, listen token.Pos
+	var firstAudit, finalAudit, readinessScan, prime, listen token.Pos
 	var audits int
 	ast.Inspect(run.Body, func(node ast.Node) bool {
 		call, ok := node.(*ast.CallExpr)
@@ -33,7 +33,12 @@ func TestStartupHealthPrimeFollowsFinalAccountingAudit(t *testing.T) {
 			return true
 		}
 		if id, ok := call.Fun.(*ast.Ident); ok {
-			if id.Name == "reconcileAcceptedAccountingAtStartup" {
+			// Run chooses the accounting mode in its startupAccounting closure.
+			// Count the calls that execute the audit, not a branch of its body.
+			if id.Name == "startupAccounting" {
+				if audits == 0 {
+					firstAudit = call.Pos()
+				}
 				audits++
 				finalAudit = call.Pos()
 			}
@@ -42,6 +47,9 @@ func TestStartupHealthPrimeFollowsFinalAccountingAudit(t *testing.T) {
 			}
 		}
 		if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
+			if id, ok := selector.X.(*ast.Ident); ok && id.Name == "reconciler" && selector.Sel.Name == "reconcileOne" {
+				readinessScan = call.Pos()
+			}
 			if id, ok := selector.X.(*ast.Ident); ok && id.Name == "net" && selector.Sel.Name == "Listen" {
 				listen = call.Pos()
 			}
@@ -50,6 +58,9 @@ func TestStartupHealthPrimeFollowsFinalAccountingAudit(t *testing.T) {
 	})
 	if audits != 2 || prime == 0 || listen == 0 {
 		t.Fatal("required startup audit/prime/listener changed")
+	}
+	if !(firstAudit < readinessScan && readinessScan < finalAudit) {
+		t.Fatal("startup accounting must run before and after the readiness scan")
 	}
 	if !(finalAudit < prime && prime < listen) {
 		t.Fatalf("health prime at %s must follow final audit %s and precede listen %s", fset.Position(prime), fset.Position(finalAudit), fset.Position(listen))

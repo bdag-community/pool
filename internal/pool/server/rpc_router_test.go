@@ -1644,7 +1644,6 @@ func seedFreshCurrentJobForRouterTest(t *testing.T, backendName string) *JobData
 	parentMu.Unlock()
 	previousInvalidationEpoch := acceptedJobInvalidationEpoch.Load()
 	previousBackendEpochs := snapshotBackendJobInvalidationEpochs()
-	previousLastInvalidation := lastJobInvalidationUnixNano.Load()
 
 	t.Cleanup(func() {
 		clientsMu.Lock()
@@ -1661,7 +1660,6 @@ func seedFreshCurrentJobForRouterTest(t *testing.T, backendName string) *JobData
 		parentMu.Unlock()
 		acceptedJobInvalidationEpoch.Store(previousInvalidationEpoch)
 		restoreBackendJobInvalidationEpochs(previousBackendEpochs)
-		lastJobInvalidationUnixNano.Store(previousLastInvalidation)
 	})
 
 	parent := strings.Repeat("b", 64)

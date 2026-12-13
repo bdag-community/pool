@@ -2485,7 +2485,6 @@ func resetCleanTemplateRefreshTestState(t *testing.T) {
 	previousSeq := cleanTemplateRefreshSeq
 	previousInvalidationEpoch := acceptedJobInvalidationEpoch.Load()
 	previousBackendEpochs := snapshotBackendJobInvalidationEpochs()
-	previousLastInvalidation := lastJobInvalidationUnixNano.Load()
 	cleanTemplateRefreshLatest = cleanTemplateRefreshRequest{}
 	cleanTemplateRefreshActive = false
 	cleanTemplateRefreshSeq = 0
@@ -2502,7 +2501,6 @@ func resetCleanTemplateRefreshTestState(t *testing.T) {
 		cleanTemplateRefreshMu.Unlock()
 		acceptedJobInvalidationEpoch.Store(previousInvalidationEpoch)
 		restoreBackendJobInvalidationEpochs(previousBackendEpochs)
-		lastJobInvalidationUnixNano.Store(previousLastInvalidation)
 	})
 }
 

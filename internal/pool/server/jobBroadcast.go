@@ -938,14 +938,6 @@ func jobReadyForResend(job *JobData) bool {
 	return job != nil && !jobInvalidatedByEpoch(job) && !job.invalidated.Load() && !job.stale.Load()
 }
 
-func stampJobInvalidationEpochs(job *JobData) {
-	if job == nil {
-		return
-	}
-	job.InvalidationEpoch = miningWork.currentInvalidationEpoch()
-	job.BackendInvalidationEpoch = miningWork.backendInvalidationEpoch(job.BackendName)
-}
-
 func pushJobToClient(c *client, baseNotify []interface{}, baseJob *JobData, seq uint64, baseJobID string, cleanOverride notifyCleanMode) error {
 	// 1) ensure extranonce1 exists
 	c.mu.Lock()
@@ -1000,8 +992,9 @@ func pushJobToClient(c *client, baseNotify []interface{}, baseJob *JobData, seq 
 		CoinbaseAddress:          baseJob.CoinbaseAddress,
 		Reward:                   baseJob.Reward,
 		BlockFees:                baseJob.BlockFees,
-		InvalidationEpoch:        miningWork.currentInvalidationEpoch(),
-		BackendInvalidationEpoch: miningWork.backendInvalidationEpoch(baseJob.BackendName),
+		InvalidationEpoch:        baseJob.InvalidationEpoch,
+		BackendInvalidationEpoch: baseJob.BackendInvalidationEpoch,
+		graceStarts:              baseJob.graceStarts,
 		TemplateKey:              baseJob.TemplateKey,
 		SentAt:                   time.Now(),
 		Extranonce1:              en1,
@@ -1429,6 +1422,13 @@ func runCleanTemplateRefreshWorker() {
 			continue
 		}
 
+		if acceptedRefreshAlreadyServed(req, tpl, time.Now()) {
+			recordCleanTemplateRefreshEvent("already_delivered")
+			if finishCleanTemplateRefreshAttempt(req.seq) {
+				return
+			}
+			continue
+		}
 		invalidated := maybeBroadcastCleanTemplate(tpl, req.reason, req.backendName)
 		recordCleanTemplateRefreshEvent("broadcast")
 
@@ -1437,6 +1437,37 @@ func runCleanTemplateRefreshWorker() {
 			return
 		}
 	}
+}
+
+// Even a full accepted block can race a template delivery on the live feed.
+// If all subscribed miners already have that exact, current, non-expired
+// replacement, a second clean push would only invalidate usable work.
+func acceptedRefreshAlreadyServed(req cleanTemplateRefreshRequest, tpl *BlockTemplate, now time.Time) bool {
+	if req.reason != "block submission accepted" || tpl == nil {
+		return false
+	}
+	parent := normalizeHex(tpl.PreviousHash)
+	key := templateKey(tpl)
+	if parent == "" || parent != normalizeHex(CurrentParent()) || key != miningWork.currentTemplateKey() {
+		return false
+	}
+	seen := false
+	for _, c := range snapshotClients() {
+		h := snapshotClientJobHealth(c, now, parent)
+		if !h.Authorized || !h.Subscribed {
+			continue
+		}
+		if req.backendName != "" && h.Backend != req.backendName {
+			continue
+		}
+		current, _ := c.currentJob.Load().(*clientCurrentJob)
+		if !h.Ready || current == nil || current.job == nil || current.id != h.CurrentJobID ||
+			current.job.TemplateKey != key || normalizeHex(current.job.ParentHash) != parent {
+			return false
+		}
+		seen = true
+	}
+	return seen && parent == normalizeHex(CurrentParent()) && key == miningWork.currentTemplateKey()
 }
 
 func latestCleanTemplateRefreshRequest() cleanTemplateRefreshRequest {
@@ -1478,16 +1509,21 @@ func handleCleanTemplateRefreshFetchError(req cleanTemplateRefreshRequest, err e
 	if !benign || !templateFetchErrorBlocksMining(reason) {
 		return
 	}
-	recordCleanTemplateRefreshEvent("readiness_hold")
-
 	backend := singleNodeBackend()
 	backendName := strings.TrimSpace(req.backendName)
 	if backendName == "" && backend != nil {
 		backendName = backend.name
 	}
-	if router := activeRPCRouter; router != nil && backend != nil {
-		router.recordTemplateRefreshReadinessHold(backend, reason, err)
+	var paused *templateFetchPaused
+	if errors.As(err, &paused) {
+		recordCleanTemplateRefreshEvent("readiness_paused")
+	} else {
+		recordCleanTemplateRefreshEvent("readiness_hold")
+		if router := activeRPCRouter; router != nil && backend != nil {
+			router.recordTemplateRefreshReadinessHold(backend, reason, err)
+		}
 	}
+	// Keep the same job checks even when a local hold prevented the fetch.
 
 	if templateFetchReadinessHoldCanPreserveCurrentJobs(reason) {
 		requireCurrentParent := templateFetchReadinessHoldRequiresCurrentParent(reason)
@@ -1631,8 +1667,7 @@ func invalidateAcceptedJobs(reason string) int {
 
 func invalidateAcceptedJobsForBackend(backendName, reason string) int {
 	now := time.Now()
-	miningWork.incrementInvalidationEpoch(backendName)
-	miningWork.recordInvalidationAt(now)
+	invalidateGeneration(backendName, now)
 
 	count := 0
 	for _, c := range snapshotClients() {
@@ -1789,12 +1824,18 @@ func mainChainHeightBackoffActive(now time.Time) (time.Duration, string, bool) {
 	return mainChainHeightBackoffUntil.Sub(now), reason, true
 }
 
+// A local refusal means no RPC was sent. It is not a new failure from the
+// node and must not move the deadline of the hold that caused the refusal.
+type templateFetchPaused struct{ reason string }
+
+func (p *templateFetchPaused) Error() string { return "getBlockTemplate paused: " + p.reason }
+
 func guardTemplateFetch(router *rpcRouter, backend *rpcBackend) error {
 	reason := router.templateFetchPauseReason(backend)
 	if reason == "" {
 		return nil
 	}
-	return fmt.Errorf("getBlockTemplate paused: %s", reason)
+	return &templateFetchPaused{reason: reason}
 }
 
 func templateSubscriptionBackend() *rpcBackend {

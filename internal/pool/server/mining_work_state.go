@@ -24,7 +24,6 @@ var (
 	// compare their captured epoch against the current lane epoch at submit time.
 	acceptedJobInvalidationEpoch atomic.Uint64
 	backendJobInvalidationEpochs sync.Map // backend name(string) -> *atomic.Uint64
-	lastJobInvalidationUnixNano  atomic.Int64
 	lastBlockMarkCleanupUnix     atomic.Int64
 	templateSeqCounter           atomic.Uint64
 	// jobHealthPublicationMu makes a template publication atomic from the
@@ -213,21 +212,6 @@ func (m miningWorkState) jobInvalidatedByEpoch(job *JobData) bool {
 		return true
 	}
 	return job.BackendName != "" && job.BackendInvalidationEpoch < m.backendInvalidationEpoch(job.BackendName)
-}
-
-func (miningWorkState) recordInvalidationAt(now time.Time) {
-	if now.IsZero() {
-		now = time.Now()
-	}
-	lastJobInvalidationUnixNano.Store(now.UnixNano())
-}
-
-func (miningWorkState) lastInvalidationAt() time.Time {
-	ns := lastJobInvalidationUnixNano.Load()
-	if ns <= 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns)
 }
 
 func (miningWorkState) markBlockCandidate(key string, now time.Time, ttl time.Duration) bool {
