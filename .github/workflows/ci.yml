@@ -41,5 +41,9 @@ jobs:
       - name: Test Go and PostgreSQL contracts
         env:
           POOL_SUBMISSION_JOURNAL_TEST_DATABASE_URL: postgresql://postgres:test-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/pool_submission_journal_test_ci?sslmode=disable
-        run: go test -mod=readonly -p 1 ./...
+          POOL_PAYOUT_OUTBOX_TEST_DATABASE_URL: postgresql://postgres:test-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/pool_payout_outbox_test_ci?sslmode=disable
+        run: |
+          set -euo pipefail
+          psql "$POOL_SUBMISSION_JOURNAL_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE pool_payout_outbox_test_ci'
+          go test -mod=readonly -p 1 ./...
       - run: go build -mod=readonly ./...

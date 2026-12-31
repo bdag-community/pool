@@ -358,7 +358,7 @@ func (s *PostgresStorage) ApplyAcceptedAccountingV1(ctx context.Context, candida
 		return result, errors.New("accepted accounting receipt and intent identities differ")
 	}
 	var existingConflicts int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM accepted_block_accounting_conflicts_v1`).Scan(&existingConflicts); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM accepted_block_accounting_conflicts_v1 f WHERE NOT $1::boolean OR f.candidate_id=$2 OR EXISTS (SELECT 1 FROM block_submission_candidates_v1 disputed WHERE disputed.candidate_id=f.candidate_id AND disputed.share_pow_hash=$3)`, s.bestEffortAccounting.Load(), candidateID[:], shareHash).Scan(&existingConflicts); err != nil {
 		return result, err
 	}
 	if existingConflicts != 0 {
@@ -455,7 +455,7 @@ func verifyAppliedAcceptedAccountingTxV1(ctx context.Context, tx pgx.Tx, intent 
 	if height != int64(intent.Height) || reward != strconv.FormatUint(intent.GrossReward, 10) || fee != strconv.FormatUint(intent.FeeAmount, 10) {
 		return errors.New("accepted legacy block differs from intent")
 	}
-	rows, err := tx.Query(ctx, `SELECT miner_address,amount::text FROM credits WHERE block_hash=$1 ORDER BY miner_address,id`, legacyKey)
+	rows, err := tx.Query(ctx, `SELECT miner_address,amount::text FROM credits WHERE block_hash=$1 ORDER BY miner_address COLLATE "C",id`, legacyKey)
 	if err != nil {
 		return err
 	}

@@ -201,7 +201,6 @@ func (c *client) recordLowDifficultyAndAdjust(now time.Time, assignedPdiff float
 		return false, old
 	}
 
-	c.prevPdiff = old
 	c.pdiff = newPdiff
 	c.windowShares = 0
 	c.expiredJobRejects = 0
@@ -278,7 +277,6 @@ func (c *client) adjustLocked(now time.Time, winDur time.Duration) (changed bool
 		return false, old, avgInterval
 	}
 
-	c.prevPdiff = old
 	c.pdiff = newPdiff
 	c.lowDiffRecoveryWindowStart = time.Time{}
 	c.lowDiffRecoveryRejects = 0

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"asicPool/internal/pool/sharejournal"
 	"asicPool/internal/pool/storage"
 )
 
@@ -227,10 +228,7 @@ func canEvaluateStaleOrdinaryShareGrace(cfg *Config, job *JobData, now time.Time
 	if !jobInvalidatedByEpoch(job) && !job.stale.Load() && !job.invalidated.Load() {
 		return false
 	}
-	invalidatedAt := jobInvalidatedAt(job)
-	if invalidatedAt.IsZero() {
-		invalidatedAt = miningWork.lastInvalidationAt()
-	}
+	invalidatedAt := firstInvalidation(job, job.invalidatedAt.Load())
 	if invalidatedAt.IsZero() {
 		return false
 	}
@@ -328,6 +326,9 @@ func validateUser(username string) (bool, string) {
 	if !evmAddressPattern.MatchString(address) {
 		return false, "username should be a valid evm address"
 	}
+	if strings.TrimLeft(address[2:], "0") == "" {
+		return false, "zero address cannot receive pool payouts"
+	}
 
 	return true, ""
 }
@@ -348,11 +349,14 @@ func handleAuthorize(c *client, req *stratumRequest) {
 		return
 	}
 
+	bound, accepted := bindAuthorizedWorker(c, username)
+	if !accepted {
+		authorizationsTotal.WithLabelValues("failure").Inc()
+		sendError(c, req.ID, 24, "reconnect to change payout address")
+		return
+	}
+	username = bound
 	authorizationsTotal.WithLabelValues("success").Inc()
-	c.mu.Lock()
-	c.username = username
-	c.authorized = true
-	c.mu.Unlock()
 
 	// Track Miner in DB
 	if c.storage != nil {
@@ -373,6 +377,19 @@ func handleAuthorize(c *client, req *stratumRequest) {
 	sendResult(c, req.ID, true)
 	log.Printf("✅ [%s] authorize accepted user=%s", c.addr, username)
 	resendCurrentJobIfReady(c)
+}
+
+// A connection's jobs and in-flight shares must retain the payout identity
+// that was authorized for that connection. A new identity requires a reconnect.
+func bindAuthorizedWorker(c *client, username string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.authorized {
+		return c.username, strings.EqualFold(c.username, username)
+	}
+	c.username = username
+	c.authorized = true
+	return username, true
 }
 
 func resendCurrentJobIfReady(c *client) {
@@ -487,7 +504,9 @@ func (p *submitPipeline) run() error {
 	binary.BigEndian.PutUint32(header[0:4], jobData.Version)
 
 	// 2. PrevHash (32 bytes)
-	if len(jobData.ParentBytes) == 32 {
+	if jobData.ASICWorkParent != nil {
+		copy(header[4:36], jobData.ASICWorkParent[:])
+	} else if len(jobData.ParentBytes) == 32 {
 		copy(header[4:36], jobData.ParentBytes)
 	} else {
 		prevBytes, _ := hex.DecodeString(jobData.ParentHash)
@@ -526,8 +545,8 @@ func (p *submitPipeline) run() error {
 	copy(header[76:80], nonceBytes)
 
 	assignedPdiff := jobData.Difficulty
-	prevDiff := jobData.PrevDiff
-	if assignedPdiff <= 0 {
+	work, workErr := acceptedShareWork(assignedPdiff)
+	if workErr != nil {
 		log.Printf("⚠️ [Submit Error] Invalid assigned difficulty: %.6f", assignedPdiff)
 		p.setLifecycle(jobData, lifecycleClassification, "rejected", "invalid_assigned_difficulty")
 		sendError(c, req.ID, 23, "server error: invalid assigned difficulty")
@@ -563,11 +582,9 @@ func (p *submitPipeline) run() error {
 		networkTarget = bitsToTarget(jobData.NBits)
 	}
 
-	shareDiffBF := new(big.Float).Quo(
-		new(big.Float).Mul(new(big.Float).SetInt(Diff1TargetPool), big.NewFloat(ShareMultiplier)),
-		new(big.Float).SetInt(hashInt),
-	)
-	shareDiff, _ := shareDiffBF.Float64()
+	// The assigned job is the authority, including for in-flight VarDiff jobs.
+	// A network candidate still follows the independent consensus target.
+	isLowDiff := !meetsShareTarget(hashInt, assignedPdiff)
 
 	// Only reject if the job's parent hash doesn't match the current network tip.
 	// We ignore sequence lag (template updates on same tip) to minimize stale rejects.
@@ -636,27 +653,44 @@ func (p *submitPipeline) run() error {
 	//    or check if it's a block. Ideally a block is also a valid share.
 	// --------------------------------------------------------------------
 
-	// Add 1% tolerance for rounding/precision issues
-	threshold := assignedPdiff * 0.99
-	isLowDiff := false
-
-	if shareDiff < threshold {
-		// Also apply tolerance to previous difficulty check
-		prevThreshold := prevDiff * 0.99
-		if prevDiff > 0 && shareDiff >= prevThreshold {
-			// Treat as valid at previous difficulty (VarDiff transition safety)
-			log.Printf("ℹ️ share meets previous diff but not new diff; "+
-				"worker=%s job=%s shareDiff≈%.6f prevDiff=%.6f pdiff=%.6f",
-				worker, jobid, shareDiff, prevDiff, assignedPdiff)
-			assignedPdiff = prevDiff
-		} else {
-			isLowDiff = true
-		}
-	}
-
 	// Variables to capture recordShareAndAdjust results
 	var diffChanged bool
 	var newPdiff float64
+	coordinator := req.submissionCoordinator
+	if coordinator == nil {
+		coordinator = c.coordinator
+	}
+	var discoveryShare *sharejournal.Share
+	if !isLowDiff {
+		if coordinator == nil || coordinator.shareAccounting == nil || coordinator.shareAccounting.journal == nil {
+			jobData.usedNonces.Delete(dupKey)
+			sharesRejected.WithLabelValues("accounting_unavailable").Inc()
+			sendError(c, req.ID, 20, "share accounting unavailable")
+			return nil
+		}
+		share := sharejournal.Share{ID: result, Miner: c.username, Work: work}
+		if isBlockCandidate {
+			discoveryShare = &share
+		} else {
+			persistCtx, cancel := context.WithTimeout(context.Background(), blockSubmissionPersistTimeout)
+			_, created, persistErr := coordinator.shareAccounting.journal.AppendAcceptedShareV1(persistCtx, share)
+			cancel()
+			if persistErr != nil {
+				// A retry resolves a lost commit acknowledgement by durable share ID.
+				jobData.usedNonces.Delete(dupKey)
+				sharesRejected.WithLabelValues("accounting_unavailable").Inc()
+				sendError(c, req.ID, 20, "share accounting pending")
+				return nil
+			}
+			if !created {
+				// The same accepted proof was already credited. Acknowledge a
+				// retry without adding its work or difficulty a second time.
+				sendSubmitAccepted(c, req.ID, header, result[:])
+				p.setLifecycle(jobData, lifecycleClassification, "accepted-share", "duplicate_durable_replay")
+				return nil
+			}
+		}
+	}
 
 	// ----------------------------------------------------------------
 	// 2) PUSH TO PPLNS (If valid share)
@@ -706,7 +740,7 @@ func (p *submitPipeline) run() error {
 			errPayload := []interface{}{23, "low difficulty share", hex.EncodeToString(header), hex.EncodeToString(result[:])}
 			resp := stratumResponse{ID: req.ID, Result: nil, Error: errPayload}
 			sendJSON(c, resp)
-			logLowDifficultyShare(c, worker, jobid, shareDiff, assignedPdiff)
+			logLowDifficultyShare(c, worker, jobid, observedShareDifficulty(hashInt), assignedPdiff)
 			if changed, recoveredPdiff := c.recordLowDifficultyAndAdjust(now, assignedPdiff); changed {
 				log.Printf("[vardiff] %s → recovery pdiff %.8f", c.addr, recoveredPdiff)
 				ResendJobToClientClean(c, false)
@@ -784,13 +818,24 @@ func (p *submitPipeline) run() error {
 			sendError(c, req.ID, 22, "invalid coinbase")
 			return nil
 		}
-		shareDiffSum.Add(assignedPdiff)
+		if !isLowDiff {
+			shareDiffSum.Add(assignedPdiff)
+		}
 		log.Printf("🎯 BLOCK FOUND height(le)=%d job=%s hash=%x target=%x",
 			binary.LittleEndian.Uint64(jobData.Height), jobid, result[:], networkTarget.Bytes())
 
 		full := make([]byte, 144+9+32)
 		binary.LittleEndian.PutUint32(full[0:4], jobData.Version)
 		copy(full[4:36], header[4:36])
+		if jobData.ASICWorkParent != nil {
+			// The work projection and canonical chain parent are distinct.
+			if len(jobData.ParentBytes) != 32 {
+				sendError(c, req.ID, 22, "invalid canonical parent")
+				return nil
+			}
+			copy(full[4:36], jobData.ParentBytes)
+			copy(full[177:181], en1[:])
+		}
 		copy(full[36:68], jobData.TxRoot)
 		copy(full[68:100], jobData.StateRoot)
 		copy(full[100:132], header[36:68])
@@ -806,19 +851,18 @@ func (p *submitPipeline) run() error {
 		// result/hashInt were already computed from this exact header above.
 		// Re-running scrypt here doubles block-candidate hashing latency.
 
-		coordinator := req.submissionCoordinator
 		if coordinator == nil {
-			coordinator = c.coordinator
-			if coordinator == nil {
-				sendError(c, req.ID, 20, "block submission pending reconciliation")
-				return nil
-			}
+			sendError(c, req.ID, 20, "block submission pending reconciliation")
+			return nil
 		}
-		durable := coordinator.submitFrozenCandidate(c, jobData, full, en2Bytes, result[:], accountingSnapshot, accountingTotalWork, req.ID)
+		durable := coordinator.submitFrozenCandidateWithShare(c, jobData, full, en2Bytes, result[:], accountingSnapshot, accountingTotalWork, req.ID, discoveryShare)
 		if durable.Disposition == storage.PutDispositionInserted && blocksFound != nil {
 			blocksFound.Inc()
 		}
 		if durable.Err != nil {
+			if coordinator.shareAccounting != nil {
+				jobData.usedNonces.Delete(dupKey)
+			}
 			durable.Decision = storage.SubmitDecisionPending
 			log.Printf("[SUBMIT] durable candidate finalization unavailable hash=%s: %v", blockKey, durable.Err)
 		}
@@ -869,7 +913,7 @@ func (p *submitPipeline) run() error {
 
 	sharesAccepted.Inc()
 	shareDiffSum.Add(assignedPdiff)
-	logValidShare(c, worker, jobid, shareDiff)
+	logValidShare(c, worker, jobid, assignedPdiff)
 
 	sendSubmitAccepted(c, req.ID, header, result[:])
 	p.setLifecycle(jobData, lifecycleClassification, "accepted-share", "ok")
@@ -1197,20 +1241,6 @@ func cleanupSubmittedBlockMarks(now time.Time) {
 	miningWork.cleanupBlockCandidateMarks(now, submittedBlockMarkTTL)
 }
 
-// ShareTargetFromDiff computes the share target for a given pool difficulty.
-//
-// For diff >= 1: target = powLimit / diff
-// For diff < 1:  target > powLimit (easier shares), which is OK for Stratum.
-func ShareTargetFromDiff(Diff1TargetPool *big.Int, diff float64) *big.Int {
-	fLimit := new(big.Float).SetInt(Diff1TargetPool)
-	fDiff := big.NewFloat(diff)
-	fT := new(big.Float).Quo(fLimit, fDiff)
-
-	t := new(big.Int)
-	fT.Int(t) // floor
-	return t
-}
-
 func TargetToLittleEndianHex(target *big.Int) string {
 	if target == nil {
 		return strings.Repeat("00", 32)
@@ -1315,12 +1345,12 @@ type validShareLogSummary struct {
 }
 
 func logValidShare(c *client, worker, jobid string, shareDiff float64) {
-	currentWork := shareDiff * 65536
+	currentWork := shareDiff * 0x1p32 // nominal hashes per assigned difficulty unit
 	summary := shouldLogValidShare(c, time.Now(), shareDiff, currentWork)
 	if !summary.ShouldLog {
 		return
 	}
-	log.Printf("✅ valid share accepted %.6f → %.0f  worker=%s  job=%s suppressed=%d suppressedDiff=%.6f suppressedWork=%.0f",
+	log.Printf("✅ valid share accepted assignedDiff=%.6f nominalHashes=%.0f  worker=%s  job=%s suppressed=%d suppressedDiff=%.6f suppressedWork=%.0f",
 		shareDiff, currentWork, worker, jobid, summary.Suppressed, summary.SuppressedDiff, summary.SuppressedWork)
 }
 

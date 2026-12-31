@@ -183,7 +183,7 @@ func TestPrepareAttemptReplaysLatestPersistedRequestUnderNewLease(t *testing.T) 
 	if _, disposition, err := s.PutCandidate(context.Background(), candidate, storageTestAccountingIntent(candidate)); err != nil || disposition != PutDispositionInserted {
 		t.Fatalf("seed candidate: disposition=%q err=%v", disposition, err)
 	}
-	first, err := s.ClaimCandidate(context.Background(), candidate.CandidateID, [16]byte{1}, 100*time.Millisecond)
+	first, err := s.ClaimCandidate(context.Background(), candidate.CandidateID, [16]byte{1}, 5*time.Second)
 	if err != nil || first == nil {
 		t.Fatalf("first lease: %#v %v", first, err)
 	}
@@ -193,11 +193,28 @@ func TestPrepareAttemptReplaysLatestPersistedRequestUnderNewLease(t *testing.T) 
 	}
 	oldBody := append([]byte(nil), orphan.RequestBody...)
 	oldDigest := orphan.RequestSHA256
-	time.Sleep(220 * time.Millisecond)
+	// The database owns the lease deadline. Waiting against the test host's
+	// wall clock can race PostgreSQL during a clock correction.
+	waitCtx, stopWait := context.WithTimeout(context.Background(), 15*time.Second)
+	defer stopWait()
+	for {
+		var expired bool
+		if err := s.pool.QueryRow(waitCtx, "SELECT clock_timestamp() >= $1::timestamptz", first.Lease.ExpiresAt).Scan(&expired); err != nil {
+			t.Fatal(err)
+		}
+		if expired {
+			break
+		}
+		select {
+		case <-waitCtx.Done():
+			t.Fatal(waitCtx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 	if reclaimed, err := s.ReclaimExpiredLeases(context.Background()); err != nil || reclaimed != 1 {
 		t.Fatalf("reclaim = %d err=%v", reclaimed, err)
 	}
-	second, err := s.ClaimCandidate(context.Background(), candidate.CandidateID, [16]byte{2}, time.Second)
+	second, err := s.ClaimCandidate(context.Background(), candidate.CandidateID, [16]byte{2}, 5*time.Second)
 	if err != nil || second == nil {
 		t.Fatalf("second lease: %#v %v", second, err)
 	}
@@ -941,5 +958,30 @@ func TestSubmissionStorageFaultBoundariesBeforeAndAfter(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestFrozenCandidateAssignedPrefixRecovery(t *testing.T) {
+	c := storageTestCandidate()
+	copy(c.HeaderBytes[177:181], []byte{1, 2, 3, 4})
+	first := blake2b.Sum256(c.HeaderBytes[:])
+	c.ExpectedBlockHash = blake2b.Sum256(first[:])
+	c.CandidateID = candidateIDForHashV1(c.ExpectedBlockHash)
+	var err error
+	c.FrozenPayload, err = encodeFrozenCandidateJournalV1(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.FrozenDigest = sha256.Sum256(c.FrozenPayload)
+	if err := validateFrozenCandidate(c); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := decodeFrozenRecoveryCandidateV1(c.FrozenPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.HeaderBytes != c.HeaderBytes || recovered.CandidateID != c.CandidateID ||
+		recovered.FrozenDigest != c.FrozenDigest {
+		t.Fatal("frozen assignment or identity changed on recovery")
 	}
 }

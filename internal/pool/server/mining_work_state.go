@@ -24,14 +24,10 @@ var (
 	// compare their captured epoch against the current lane epoch at submit time.
 	acceptedJobInvalidationEpoch atomic.Uint64
 	backendJobInvalidationEpochs sync.Map // backend name(string) -> *atomic.Uint64
-	lastJobInvalidationUnixNano  atomic.Int64
 	lastBlockMarkCleanupUnix     atomic.Int64
 	templateSeqCounter           atomic.Uint64
-	// jobHealthPublicationMu makes a template publication atomic from the
-	// health endpoint's point of view. A clean publication invalidates the old
-	// jobs before replacing each client's current job; without this boundary a
-	// health scrape can observe the intentionally mixed intermediate state and
-	// report every productive ASIC as stale or invalidated.
+	// Keep parent, invalidation and enqueue atomic for health readers.
+	broadcastSnapshotMu    sync.RWMutex
 	jobHealthPublicationMu sync.RWMutex
 
 	parentMu   sync.Mutex
@@ -97,12 +93,16 @@ func (miningWorkState) rangeAcceptedJobs(fn func(key string, job *JobData) bool)
 }
 
 func (miningWorkState) rememberLatestBroadcast(baseNotify []interface{}, baseJob *JobData, seq uint64) {
+	broadcastSnapshotMu.Lock()
+	defer broadcastSnapshotMu.Unlock()
 	lastSeq.Store(seq)
 	lastBaseJobVal.Store(baseJob)
 	lastBaseNotifyVal.Store(baseNotify)
 }
 
 func (miningWorkState) latestBroadcast() ([]interface{}, *JobData, uint64) {
+	broadcastSnapshotMu.RLock()
+	defer broadcastSnapshotMu.RUnlock()
 	baseNotify, _ := lastBaseNotifyVal.Load().([]interface{})
 	baseJob, _ := lastBaseJobVal.Load().(*JobData)
 	return baseNotify, baseJob, lastSeq.Load()
@@ -213,21 +213,6 @@ func (m miningWorkState) jobInvalidatedByEpoch(job *JobData) bool {
 		return true
 	}
 	return job.BackendName != "" && job.BackendInvalidationEpoch < m.backendInvalidationEpoch(job.BackendName)
-}
-
-func (miningWorkState) recordInvalidationAt(now time.Time) {
-	if now.IsZero() {
-		now = time.Now()
-	}
-	lastJobInvalidationUnixNano.Store(now.UnixNano())
-}
-
-func (miningWorkState) lastInvalidationAt() time.Time {
-	ns := lastJobInvalidationUnixNano.Load()
-	if ns <= 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns)
 }
 
 func (miningWorkState) markBlockCandidate(key string, now time.Time, ttl time.Duration) bool {

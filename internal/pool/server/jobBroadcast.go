@@ -589,19 +589,20 @@ func shouldForceTemplateTTLRefresh(now time.Time) bool {
 
 // remoteGBTResult mirrors the enriched RemoteGBTResult from the blockdag node.
 type remoteGBTResult struct {
-	Seq             uint64   `json:"seq"`
-	HeaderHex       string   `json:"headerhex"`
-	TxMerklePath    []string `json:"txmerklepath,omitempty"`
-	Version         uint32   `json:"version"`
-	PreviousHash    string   `json:"previousblockhash"`
-	TxRoot          string   `json:"txroot"`
-	StateRoot       string   `json:"stateroot"`
-	NBits           string   `json:"nbits"`
-	CurTime         int64    `json:"curtime"`
-	Height          int64    `json:"height"`
-	CoinbaseAddress string   `json:"coinbase_address"`
-	Reward          uint64   `json:"reward"`
-	BlockFees       int64    `json:"block_fees"`
+	ASICWorkTemplate *string  `json:"asic_work_template,omitempty"`
+	Seq              uint64   `json:"seq"`
+	HeaderHex        string   `json:"headerhex"`
+	TxMerklePath     []string `json:"txmerklepath,omitempty"`
+	Version          uint32   `json:"version"`
+	PreviousHash     string   `json:"previousblockhash"`
+	TxRoot           string   `json:"txroot"`
+	StateRoot        string   `json:"stateroot"`
+	NBits            string   `json:"nbits"`
+	CurTime          int64    `json:"curtime"`
+	Height           int64    `json:"height"`
+	CoinbaseAddress  string   `json:"coinbase_address"`
+	Reward           uint64   `json:"reward"`
+	BlockFees        int64    `json:"block_fees"`
 }
 
 func (r *remoteGBTResult) toBlockTemplate() (*BlockTemplate, error) {
@@ -618,13 +619,14 @@ func (r *remoteGBTResult) toBlockTemplate() (*BlockTemplate, error) {
 		PoWDiffReference: struct {
 			Nbits string `json:"nbits"`
 		}{Nbits: r.NBits},
-		CurTime:         int(r.CurTime),
-		PreviousHash:    r.PreviousHash,
-		Height:          r.Height,
-		CoinbaseAddress: r.CoinbaseAddress,
-		Reward:          int64(r.Reward),
-		BlockFees:       r.BlockFees,
-		SourceSeq:       r.Seq,
+		CurTime:          int(r.CurTime),
+		PreviousHash:     r.PreviousHash,
+		ASICWorkTemplate: r.ASICWorkTemplate,
+		Height:           r.Height,
+		CoinbaseAddress:  r.CoinbaseAddress,
+		Reward:           int64(r.Reward),
+		BlockFees:        r.BlockFees,
+		SourceSeq:        r.Seq,
 	}, nil
 }
 
@@ -876,7 +878,7 @@ func pushToAllMinersWithVarDiff(baseNotify []interface{}, baseJob *JobData, seq 
 		if changed, newP, _ := c.adjustOnTimer(now); changed {
 			log.Printf("VarDiff timer update %s: pdiff=%.6f", c.addr, newP)
 		}
-		pushJobToClient(c, baseNotify, baseJob, seq, baseJobID, preserveNotifyClean)
+		c.delivery.enqueue(activeSubmissionDrain, workNotice{baseNotify, baseJob, seq, baseJobID, notifyCleanFlag(baseNotify)}, c.deliverNotice)
 	}
 }
 
@@ -938,15 +940,13 @@ func jobReadyForResend(job *JobData) bool {
 	return job != nil && !jobInvalidatedByEpoch(job) && !job.invalidated.Load() && !job.stale.Load()
 }
 
-func stampJobInvalidationEpochs(job *JobData) {
-	if job == nil {
-		return
-	}
-	job.InvalidationEpoch = miningWork.currentInvalidationEpoch()
-	job.BackendInvalidationEpoch = miningWork.backendInvalidationEpoch(job.BackendName)
-}
-
 func pushJobToClient(c *client, baseNotify []interface{}, baseJob *JobData, seq uint64, baseJobID string, cleanOverride notifyCleanMode) error {
+	// Resends and broadcasts must serialize the complete difficulty/job pair.
+	c.delivery.send.Lock()
+	defer c.delivery.send.Unlock()
+	if seq < c.delivery.sent || !jobReadyForResend(baseJob) {
+		return nil
+	}
 	// 1) ensure extranonce1 exists
 	c.mu.Lock()
 	if c.extranonce1 == ([4]byte{}) {
@@ -969,7 +969,6 @@ func pushJobToClient(c *client, baseNotify []interface{}, baseJob *JobData, seq 
 	// 3) Get current difficulty
 	c.diffMu.Lock()
 	pdiff := c.pdiff
-	prevPdiff := c.prevPdiff
 	c.diffMu.Unlock()
 
 	// Bootstrap if needed
@@ -1000,13 +999,13 @@ func pushJobToClient(c *client, baseNotify []interface{}, baseJob *JobData, seq 
 		CoinbaseAddress:          baseJob.CoinbaseAddress,
 		Reward:                   baseJob.Reward,
 		BlockFees:                baseJob.BlockFees,
-		InvalidationEpoch:        miningWork.currentInvalidationEpoch(),
-		BackendInvalidationEpoch: miningWork.backendInvalidationEpoch(baseJob.BackendName),
+		InvalidationEpoch:        baseJob.InvalidationEpoch,
+		BackendInvalidationEpoch: baseJob.BackendInvalidationEpoch,
+		graceStarts:              baseJob.graceStarts,
 		TemplateKey:              baseJob.TemplateKey,
 		SentAt:                   time.Now(),
 		Extranonce1:              en1,
-		Difficulty:               pdiff,     // Store the EXACT pdiff we sent
-		PrevDiff:                 prevPdiff, // Store the EXACT prevPdiff
+		Difficulty:               pdiff, // Store the EXACT pdiff we sent
 	}
 	jobCopy.blockSubmitted.Store(false)
 
@@ -1014,6 +1013,11 @@ func pushJobToClient(c *client, baseNotify []interface{}, baseJob *JobData, seq 
 	notify := make([]interface{}, len(baseNotify))
 	copy(notify, baseNotify)
 	notify[0] = jobID
+	if baseJob.ASICWorkTemplate != nil {
+		parent := deriveLegacyASICWorkParent(*baseJob.ASICWorkTemplate, en1)
+		jobCopy.ASICWorkParent = &parent
+		notify[1] = hex.EncodeToString(parent[:])
+	}
 
 	// Normal broadcasts preserve the template's clean_jobs flag. Resends pass
 	// an explicit override: clean=true for recovery, clean=false for routine
@@ -1032,6 +1036,7 @@ func pushJobToClient(c *client, baseNotify []interface{}, baseJob *JobData, seq 
 		log.Printf("[ERROR]Error sending notify to %s: %v", c.addr, err)
 		return err
 	}
+	c.delivery.sent = seq
 	rememberClientCurrentJob(c, jobID, jobCopy)
 
 	// log.Printf("[DEBUG_NOTIFY] Successfully sent jobID=%s to %s (stored in acceptedJobs)", jobID, c.addr)
@@ -1064,11 +1069,8 @@ func broadcastTemplateWithCleanMode(tpl *BlockTemplate, force bool, reason strin
 		return false
 	}
 
-	// A template publication changes several independently synchronized pieces
-	// of state: the strict parent, invalidation epoch, latest broadcast, and each
-	// client's current job. Serialize publishers and keep health readers outside
-	// that short mutation window so monitoring and auto-healing never react to a
-	// partially installed template.
+	// Publish one coherent template and enqueue it for each miner. Actual
+	// delivery is independent. Health readers see the last successfully sent job.
 	jobHealthPublicationMu.Lock()
 	defer jobHealthPublicationMu.Unlock()
 
@@ -1238,7 +1240,7 @@ func templateKey(tpl *BlockTemplate) string {
 	// other header/template inputs that can change candidate validity are bound
 	// so retained-job admission cannot cross a difficulty, height, payout, or
 	// reward transition merely because the parent and roots happen to match.
-	return strings.Join([]string{
+	parts := []string{
 		parent,
 		state,
 		txRoot,
@@ -1248,7 +1250,11 @@ func templateKey(tpl *BlockTemplate) string {
 		normalizeHex(tpl.CoinbaseAddress),
 		strconv.FormatInt(tpl.Reward, 10),
 		strconv.FormatInt(tpl.BlockFees, 10),
-	}, "|")
+	}
+	if tpl.ASICWorkTemplate != nil {
+		parts = append(parts, legacyASICTemplateKey(tpl.ASICWorkTemplate))
+	}
+	return strings.Join(parts, "|")
 }
 
 func pushVarDiffTicks() {
@@ -1429,6 +1435,13 @@ func runCleanTemplateRefreshWorker() {
 			continue
 		}
 
+		if acceptedRefreshAlreadyServed(req, tpl, time.Now()) {
+			recordCleanTemplateRefreshEvent("already_delivered")
+			if finishCleanTemplateRefreshAttempt(req.seq) {
+				return
+			}
+			continue
+		}
 		invalidated := maybeBroadcastCleanTemplate(tpl, req.reason, req.backendName)
 		recordCleanTemplateRefreshEvent("broadcast")
 
@@ -1437,6 +1450,37 @@ func runCleanTemplateRefreshWorker() {
 			return
 		}
 	}
+}
+
+// Even a full accepted block can race a template delivery on the live feed.
+// If all subscribed miners already have that exact, current, non-expired
+// replacement, a second clean push would only invalidate usable work.
+func acceptedRefreshAlreadyServed(req cleanTemplateRefreshRequest, tpl *BlockTemplate, now time.Time) bool {
+	if req.reason != "block submission accepted" || tpl == nil {
+		return false
+	}
+	parent := normalizeHex(tpl.PreviousHash)
+	key := templateKey(tpl)
+	if parent == "" || parent != normalizeHex(CurrentParent()) || key != miningWork.currentTemplateKey() {
+		return false
+	}
+	seen := false
+	for _, c := range snapshotClients() {
+		h := snapshotClientJobHealth(c, now, parent)
+		if !h.Authorized || !h.Subscribed {
+			continue
+		}
+		if req.backendName != "" && h.Backend != req.backendName {
+			continue
+		}
+		current, _ := c.currentJob.Load().(*clientCurrentJob)
+		if !h.Ready || current == nil || current.job == nil || current.id != h.CurrentJobID ||
+			current.job.TemplateKey != key || normalizeHex(current.job.ParentHash) != parent {
+			return false
+		}
+		seen = true
+	}
+	return seen && parent == normalizeHex(CurrentParent()) && key == miningWork.currentTemplateKey()
 }
 
 func latestCleanTemplateRefreshRequest() cleanTemplateRefreshRequest {
@@ -1478,16 +1522,21 @@ func handleCleanTemplateRefreshFetchError(req cleanTemplateRefreshRequest, err e
 	if !benign || !templateFetchErrorBlocksMining(reason) {
 		return
 	}
-	recordCleanTemplateRefreshEvent("readiness_hold")
-
 	backend := singleNodeBackend()
 	backendName := strings.TrimSpace(req.backendName)
 	if backendName == "" && backend != nil {
 		backendName = backend.name
 	}
-	if router := activeRPCRouter; router != nil && backend != nil {
-		router.recordTemplateRefreshReadinessHold(backend, reason, err)
+	var paused *templateFetchPaused
+	if errors.As(err, &paused) {
+		recordCleanTemplateRefreshEvent("readiness_paused")
+	} else {
+		recordCleanTemplateRefreshEvent("readiness_hold")
+		if router := activeRPCRouter; router != nil && backend != nil {
+			router.recordTemplateRefreshReadinessHold(backend, reason, err)
+		}
 	}
+	// Keep the same job checks even when a local hold prevented the fetch.
 
 	if templateFetchReadinessHoldCanPreserveCurrentJobs(reason) {
 		requireCurrentParent := templateFetchReadinessHoldRequiresCurrentParent(reason)
@@ -1631,8 +1680,7 @@ func invalidateAcceptedJobs(reason string) int {
 
 func invalidateAcceptedJobsForBackend(backendName, reason string) int {
 	now := time.Now()
-	miningWork.incrementInvalidationEpoch(backendName)
-	miningWork.recordInvalidationAt(now)
+	invalidateGeneration(backendName, now)
 
 	count := 0
 	for _, c := range snapshotClients() {
@@ -1789,12 +1837,18 @@ func mainChainHeightBackoffActive(now time.Time) (time.Duration, string, bool) {
 	return mainChainHeightBackoffUntil.Sub(now), reason, true
 }
 
+// A local refusal means no RPC was sent. It is not a new failure from the
+// node and must not move the deadline of the hold that caused the refusal.
+type templateFetchPaused struct{ reason string }
+
+func (p *templateFetchPaused) Error() string { return "getBlockTemplate paused: " + p.reason }
+
 func guardTemplateFetch(router *rpcRouter, backend *rpcBackend) error {
 	reason := router.templateFetchPauseReason(backend)
 	if reason == "" {
 		return nil
 	}
-	return fmt.Errorf("getBlockTemplate paused: %s", reason)
+	return &templateFetchPaused{reason: reason}
 }
 
 func templateSubscriptionBackend() *rpcBackend {
@@ -2191,6 +2245,13 @@ func buildNotify(jobID string, tmpl *BlockTemplate, clean bool) ([]interface{}, 
 		return nil, nil, fmt.Errorf("invalid previous hash: %s", tmpl.PreviousHash)
 	}
 	job.ParentBytes = parentBytes
+	if tmpl.ASICWorkTemplate != nil {
+		work, err := parseLegacyASICTemplate(*tmpl.ASICWorkTemplate)
+		if err != nil {
+			return nil, nil, err
+		}
+		job.ASICWorkTemplate = &work
+	}
 
 	// BlockDAG Stratum: ["job_id","prevhash","bbversion","nbits","ntime",clean]
 	// prevhash is hex string (32 bytes)

@@ -1660,7 +1660,6 @@ func TestInvalidatedLatestBroadcastIsNotResent(t *testing.T) {
 		sessionID:  "session-1",
 		rw:         bufio.NewReadWriter(bufio.NewReader(bytes.NewReader(nil)), bufio.NewWriter(&writes)),
 		pdiff:      1.0,
-		prevPdiff:  0.5,
 	}
 	c.extranonce1 = [4]byte{1, 2, 3, 4}
 
@@ -1739,6 +1738,7 @@ func TestCleanRefreshBroadcastLeavesLatestWorkResendable(t *testing.T) {
 	if invalidated := maybeBroadcastCleanTemplate(tpl, "test clean refresh", "node"); invalidated != 1 {
 		t.Fatalf("invalidated jobs = %d, want 1", invalidated)
 	}
+	waitRC11DeliveryIdle(t, activeClient)
 	if !oldJob.invalidated.Load() || !jobInvalidatedByEpoch(oldJob) {
 		t.Fatal("clean refresh did not invalidate the replaced current job")
 	}
@@ -1763,7 +1763,6 @@ func TestCleanRefreshBroadcastLeavesLatestWorkResendable(t *testing.T) {
 		sessionID:  "stale-session",
 		rw:         bufio.NewReadWriter(bufio.NewReader(bytes.NewReader(nil)), bufio.NewWriter(&writes)),
 		pdiff:      1.0,
-		prevPdiff:  0.5,
 	}
 	staleClient.extranonce1 = [4]byte{5, 6, 7, 8}
 	staleClient.currentJob.Store(&clientCurrentJob{id: "old-job", job: oldJob})
@@ -1906,7 +1905,6 @@ func TestPushToAllMinersAppliesVarDiffBeforeNotify(t *testing.T) {
 		addr:         "miner-1",
 		rw:           bufio.NewReadWriter(bufio.NewReader(bytes.NewReader(nil)), bufio.NewWriter(&writes)),
 		pdiff:        1.0,
-		prevPdiff:    0.5,
 		windowStart:  time.Now().Add(-windowSize - time.Second),
 		windowShares: int(desiredSharesPerWindow() * 4),
 	}
@@ -1919,6 +1917,7 @@ func TestPushToAllMinersAppliesVarDiffBeforeNotify(t *testing.T) {
 	baseNotify := []interface{}{"base-job", "prev", "ver", "bits", "time", false}
 	baseJob := &JobData{NBits: 0x1d00ffff, CreatedAt: time.Now()}
 	pushToAllMinersWithVarDiff(baseNotify, baseJob, 99)
+	waitRC11DeliveryIdle(t, c)
 
 	messages := decodeStratumPushes(t, writes.Bytes())
 	if len(messages) != 2 {
@@ -1950,8 +1949,10 @@ func TestPushToAllMinersAppliesVarDiffBeforeNotify(t *testing.T) {
 	if !almostEqual(job.Difficulty, pushedDiff) {
 		t.Fatalf("job difficulty = %.6f, pushed difficulty = %.6f", job.Difficulty, pushedDiff)
 	}
-	if !almostEqual(job.PrevDiff, 1.0) {
-		t.Fatalf("job previous difficulty = %.6f, want old difficulty 1.0", job.PrevDiff)
+	// A new job must not accept the weaker target that applied before retarget.
+	oldTarget := ShareTargetFromDiff(Diff1TargetPool, 1.0)
+	if oldTarget == nil || !meetsShareTarget(oldTarget, 1.0) || meetsShareTarget(oldTarget, job.Difficulty) {
+		t.Fatal("new job accepted prior difficulty instead of its assigned target")
 	}
 }
 
@@ -1967,7 +1968,6 @@ func TestPushJobToClientDeletesAcceptedJobOnNotifyFailure(t *testing.T) {
 		addr:      "miner-1",
 		rw:        bufio.NewReadWriter(bufio.NewReader(bytes.NewReader(nil)), bufio.NewWriter(writes)),
 		pdiff:     1.0,
-		prevPdiff: 0.5,
 	}
 	c.extranonce1 = [4]byte{1, 2, 3, 4}
 
@@ -2485,7 +2485,6 @@ func resetCleanTemplateRefreshTestState(t *testing.T) {
 	previousSeq := cleanTemplateRefreshSeq
 	previousInvalidationEpoch := acceptedJobInvalidationEpoch.Load()
 	previousBackendEpochs := snapshotBackendJobInvalidationEpochs()
-	previousLastInvalidation := lastJobInvalidationUnixNano.Load()
 	cleanTemplateRefreshLatest = cleanTemplateRefreshRequest{}
 	cleanTemplateRefreshActive = false
 	cleanTemplateRefreshSeq = 0
@@ -2502,7 +2501,6 @@ func resetCleanTemplateRefreshTestState(t *testing.T) {
 		cleanTemplateRefreshMu.Unlock()
 		acceptedJobInvalidationEpoch.Store(previousInvalidationEpoch)
 		restoreBackendJobInvalidationEpochs(previousBackendEpochs)
-		lastJobInvalidationUnixNano.Store(previousLastInvalidation)
 	})
 }
 
@@ -2608,5 +2606,24 @@ func testCleanRefreshBlockTemplate(parent string, height int64) *BlockTemplate {
 		CoinbaseAddress: testPoolCoinbase,
 		Reward:          1,
 		BlockFees:       0,
+	}
+}
+
+// Broadcasts now enqueue per-client notices. Observe completion under the
+// delivery mutex before reading the test writer or resetting shared state.
+func waitRC11DeliveryIdle(t *testing.T, c *client) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.delivery.mu.Lock()
+		running := c.delivery.running
+		c.delivery.mu.Unlock()
+		if !running {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("client delivery did not drain")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

@@ -135,7 +135,8 @@ func TestSubmissionReconcilerPostgresProcessRestartPreparedOrphanAccepted(t *tes
 		runSubmissionRestartChild(t, phase)
 		return
 	}
-	databaseURL := submissionRestartDatabaseURL(t)
+	_ = submissionRestartDatabaseURL(t) // Validate the configured loopback endpoint before creating the fixture.
+	databaseURL := serverTestDatabaseURL(t)
 	candidate := submissionRestartCandidate(t)
 	var calls atomic.Int32
 	var outbound []byte
@@ -151,7 +152,7 @@ func TestSubmissionReconcilerPostgresProcessRestartPreparedOrphanAccepted(t *tes
 	}))
 	defer server.Close()
 
-	runSubmissionRestartChildWithEndpoint(t, "phase-a", "")
+	runSubmissionRestartChildWithEndpoint(t, databaseURL, "phase-a", "")
 	pool := openSubmissionRestartPool(t, databaseURL)
 	old := readSubmissionRestartAttempt(t, pool, candidate, 1)
 	oldBody := append([]byte(nil), old.body...)
@@ -163,9 +164,22 @@ func TestSubmissionReconcilerPostgresProcessRestartPreparedOrphanAccepted(t *tes
 	if err != nil || !bytes.Equal(oldBody, wantOldBody) {
 		t.Fatalf("phase-A prepared bytes got=%q want=%q err=%v", oldBody, wantOldBody, err)
 	}
+	// Wait on the actual database lease instead of assuming that a fixed sleep
+	// covers process scheduling and setup under constrained hosts.
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	tag, err := pool.Exec(waitCtx, `SELECT pg_sleep(GREATEST(EXTRACT(EPOCH FROM (lease_expires_at-clock_timestamp())),0)+0.05) FROM block_submission_state_v1 WHERE candidate_id=$1 AND state='in_flight'`, candidate.CandidateID[:])
+	if err != nil || tag.RowsAffected() != 1 {
+		waitCancel()
+		t.Fatalf("wait for real lease expiry: rows=%d err=%v", tag.RowsAffected(), err)
+	}
+	var expired bool
+	if err = pool.QueryRow(waitCtx, `SELECT lease_expires_at <= clock_timestamp() FROM block_submission_state_v1 WHERE candidate_id=$1 AND state='in_flight'`, candidate.CandidateID[:]).Scan(&expired); err != nil || !expired {
+		waitCancel()
+		t.Fatalf("lease did not expire: expired=%t err=%v", expired, err)
+	}
+	waitCancel()
 	pool.Close()
-	time.Sleep(220 * time.Millisecond)
-	runSubmissionRestartChildWithEndpoint(t, "phase-b", server.URL)
+	runSubmissionRestartChildWithEndpoint(t, databaseURL, "phase-b", server.URL)
 	if calls.Load() != 1 || !bytes.Equal(outbound, oldBody) {
 		t.Fatalf("phase-B calls/body=%d/%x, want 1/%x", calls.Load(), outbound, oldBody)
 	}
@@ -204,7 +218,7 @@ func TestSubmissionReconcilerPostgresProcessRestartPreparedOrphanAccepted(t *tes
 		t.Fatalf("reopened state/receipts/effects/blocks/credits/miner/amount=%q/%d/%d/%d/%d/%q/%q", state, receipts, effects, blocks, credits, miner, amount)
 	}
 	pool.Close()
-	runSubmissionRestartChildWithEndpoint(t, "phase-c", server.URL)
+	runSubmissionRestartChildWithEndpoint(t, databaseURL, "phase-c", server.URL)
 	if calls.Load() != 1 {
 		t.Fatalf("final reconciliation added HTTP calls: %d", calls.Load())
 	}
@@ -215,7 +229,7 @@ func submissionRestartDatabaseURL(t *testing.T) string {
 	raw := strings.TrimSpace(os.Getenv("POOL_SUBMISSION_JOURNAL_TEST_DATABASE_URL"))
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() != "127.0.0.1" || u.Port() == "" || !strings.HasPrefix(strings.TrimPrefix(u.Path, "/"), "pool_submission_journal_test_") {
-		t.Fatalf("invalid disposable PostgreSQL URL %q", raw)
+		t.Fatal("invalid disposable PostgreSQL URL")
 	}
 	return raw
 }
@@ -252,10 +266,10 @@ func readSubmissionRestartAttempt(t *testing.T, pool *pgxpool.Pool, candidate Fr
 	return attempt
 }
 
-func runSubmissionRestartChildWithEndpoint(t *testing.T, phase, endpoint string) {
+func runSubmissionRestartChildWithEndpoint(t *testing.T, databaseURL, phase, endpoint string) {
 	t.Helper()
 	command := exec.Command(os.Args[0], "-test.run", "^TestSubmissionReconcilerPostgresProcessRestartPreparedOrphanAccepted$", "-test.v")
-	command.Env = append(os.Environ(), "POOL_RESTART_PHASE="+phase, "POOL_RESTART_ENDPOINT="+endpoint)
+	command.Env = append(os.Environ(), "POOL_SUBMISSION_JOURNAL_TEST_DATABASE_URL="+databaseURL, "POOL_RESTART_PHASE="+phase, "POOL_RESTART_ENDPOINT="+endpoint)
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("restart child %s: %v\n%s", phase, err, output)
@@ -291,7 +305,7 @@ func runSubmissionRestartChild(t *testing.T, phase string) {
 		if _, disposition, err := journal.PutCandidate(context.Background(), candidate, testAcceptedAccounting(t, candidate)); err != nil || disposition != storage.PutDispositionInserted {
 			t.Fatalf("phase-A candidate: %q %v", disposition, err)
 		}
-		lease, err := journal.ClaimCandidate(context.Background(), candidate.CandidateID, [16]byte{1}, 100*time.Millisecond)
+		lease, err := journal.ClaimCandidate(context.Background(), candidate.CandidateID, [16]byte{1}, 5*time.Second)
 		if err != nil || lease == nil {
 			t.Fatalf("phase-A lease: %#v %v", lease, err)
 		}

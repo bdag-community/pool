@@ -203,11 +203,13 @@ func (s *PostgresStorage) VerifySubmissionJournalV1(ctx context.Context, chainID
 	}
 	s.jobRecovery.Store(nil)
 	s.discoveryRecovery.Store(nil)
+	s.unpricedSubmissionHold.Store(nil)
 	verified := false
 	defer func() {
 		if !verified {
 			s.jobRecovery.Store(nil)
 			s.discoveryRecovery.Store(nil)
+			s.unpricedSubmissionHold.Store(nil)
 		}
 	}()
 	if err := verifyJournalCatalogV1(ctx, s.pool); err != nil {
@@ -219,6 +221,16 @@ func (s *PostgresStorage) VerifySubmissionJournalV1(ctx context.Context, chainID
 	}
 	if incompatible != 0 {
 		return fmt.Errorf("submission journal contains %d incompatible candidate identities", incompatible)
+	}
+	if s.bestEffortAccounting.Load() {
+		// A historical accounting dispute is not a reason to stop submitting
+		// unrelated candidates. An exact known duplicate may still be recovered
+		// for owner allocation, but an unqualified one is never asserted valid.
+		if hold, err := s.verifyUnpricedSubmissionHoldV1(ctx, chainID, backendID); err == nil && hold != nil {
+			s.unpricedSubmissionHold.Store(hold)
+		}
+		verified = true
+		return nil
 	}
 	discovery, err := s.verifyDiscoveryRecoveryAllowanceV1(ctx)
 	if err != nil {
@@ -232,6 +244,13 @@ func (s *PostgresStorage) VerifySubmissionJournalV1(ctx context.Context, chainID
 	if conflicts != 0 {
 		if conflicts != 1 {
 			return fmt.Errorf("submission conflict latch contains %d rows", conflicts)
+		}
+		if hold, err := s.verifyUnpricedSubmissionHoldV1(ctx, chainID, backendID); err != nil {
+			return fmt.Errorf("unpriced submission hold verification failed: %w", err)
+		} else if hold != nil {
+			s.unpricedSubmissionHold.Store(hold)
+			verified = true
+			return nil
 		}
 		allowance, err := s.verifyJobRecoveryAllowanceV1(ctx)
 		if err != nil {
@@ -951,7 +970,10 @@ func validateFrozenCandidate(c FrozenCandidateV1) error {
 	if len(c.FrozenPayload) == 0 || len(c.HeaderBytes) != journalHeaderBytesV1 || len(c.ExtraNonce2) != 4 || len(c.NonceBytes) != 4 {
 		return errors.New("candidate frozen bytes have invalid width")
 	}
-	if !bytes.Equal(c.ParentHash[:], c.HeaderBytes[4:36]) || !bytes.Equal(c.NonceBytes[:], c.HeaderBytes[181:185]) || c.HeaderBytes[176] != 0x0a || !bytes.Equal(c.HeaderBytes[177:181], []byte{0, 0, 0, 0}) {
+	// The pool validates the worker prefix against the issued job before
+	// freezing. The complete header (including that prefix) is committed by
+	// the Core hash and frozen digest below, including during recovery.
+	if !bytes.Equal(c.ParentHash[:], c.HeaderBytes[4:36]) || !bytes.Equal(c.NonceBytes[:], c.HeaderBytes[181:185]) || c.HeaderBytes[176] != 0x0a {
 		return errors.New("candidate header fields are inconsistent")
 	}
 	if new(big.Int).SetUint64(binary.LittleEndian.Uint64(c.HeaderBytes[140:148])).Cmp(c.Height) != 0 {
