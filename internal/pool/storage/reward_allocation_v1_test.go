@@ -81,11 +81,6 @@ func TestPostgresRewardAllocationCreatesScopedCreditsOnce(t *testing.T) {
 	// candidate's original allocation or the wallet-scoped payout guard.
 	installUnpricedHoldFixture(t, s, ctx)
 	s.SetBestEffortAccounting(true)
-	changedObservation := observation
-	changedObservation.OtherFeesWei = "6"
-	if _, err := s.RecordRewardObservationV1(ctx, candidate.CandidateID, wallet, changedObservation); err == nil {
-		t.Fatal("changed observation did not preserve a conflict")
-	}
 	if _, found, err := s.NextMatureRewardV1(ctx, candidate.Height.Uint64()-1); err != nil || found {
 		t.Fatalf("immature discovery selected: %t %v", found, err)
 	}
@@ -173,5 +168,40 @@ func TestPostgresRewardAllocationCreatesScopedCreditsOnce(t *testing.T) {
 	}
 	if _, err = s.AllocateObservedRewardV1(ctx, candidate.CandidateID, big.NewInt(1404), candidate.BackendID, wallet, testMatureRewardVerifier{true}); err == nil {
 		t.Fatal("modified credit was accepted")
+	}
+}
+
+func TestPostgresConflictingRewardCannotAllocateEvenBestEffort(t *testing.T) {
+	s, ctx, _, candidate := acceptedUnpricedFixture(t)
+	for _, name := range []string{"20261117_reward_observations_v1.sql", "20261117_reward_credits_v1.sql", "20261118_reward_evm_claims_v1.sql", "20261119_operator_default_v1.sql"} {
+		path := filepath.Join(filepath.Dir(testSourceFile()), "..", "..", "..", "migrations", name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.pool.Exec(ctx, string(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wallet := testRewardWallet(candidate)
+	observation := RewardObservationV1{NativeBlockHash: common.Hash(candidate.ExpectedBlockHash), NativeOrder: 4, NativeHeight: candidate.Height.Uint64(), EVMBlockHash: common.HexToHash("0x11"), EVMBlockNumber: 8, EVMStateRoot: common.HexToHash("0x12"), Wallet: wallet, SubsidyWei: "700", OtherFeesWei: "5", SelfPaidFeesWei: "2"}
+	if _, err := s.RecordRewardObservationV1(ctx, candidate.CandidateID, wallet, observation); err != nil {
+		t.Fatal(err)
+	}
+	s.SetBestEffortAccounting(true)
+	changedObservation := observation
+	changedObservation.OtherFeesWei = "6"
+	if _, err := s.RecordRewardObservationV1(ctx, candidate.CandidateID, wallet, changedObservation); err == nil {
+		t.Fatal("changed observation did not preserve a conflict")
+	}
+	if _, found, err := s.NextMatureRewardV1(ctx, candidate.Height.Uint64()); err != nil || found {
+		t.Fatalf("conflicting discovery selected: %t %v", found, err)
+	}
+	if created, err := s.AllocateObservedRewardV1(ctx, candidate.CandidateID, big.NewInt(1404), candidate.BackendID, wallet, testMatureRewardVerifier{true}); err == nil || created {
+		t.Fatalf("conflicting reward was not held: created=%t err=%v", created, err)
+	}
+	var allocations, credits int
+	if err := s.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM pool_reward_observations_v1.allocations WHERE candidate_id=$1), (SELECT count(*) FROM pool_reward_observations_v1.credit_bindings WHERE candidate_id=$1)`, candidate.CandidateID[:]).Scan(&allocations, &credits); err != nil || allocations != 0 || credits != 0 {
+		t.Fatalf("conflicting observation produced accounting records: %d %d %v", allocations, credits, err)
 	}
 }

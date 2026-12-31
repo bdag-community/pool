@@ -41,7 +41,9 @@ func TestPipelinePlansOnlyFencedCanonicalPayments(t *testing.T) {
 	check("duplicate credit", 7, 7, []pipelinePendingV1{a, dup}, 12, pipelineWaitV1, 0, true)
 	failed := b
 	failed.Successful = false
-	check("reverted payout", 7, 7, []pipelinePendingV1{a, failed}, 12, pipelineWaitV1, 0, true)
+	// An included revert freezes new sends until the first intent is resolved;
+	// without sufficient evidence it must not confirm, broadcast or prepare.
+	check("reverted payout waits", 7, 7, []pipelinePendingV1{a, failed}, 12, pipelineWaitV1, 0, false)
 	missingFirst := a
 	missingFirst.Included, missingFirst.Canonical, missingFirst.Confirmations = false, false, 0
 	check("canonical receipt after missing nonce", 5, 7, []pipelinePendingV1{missingFirst, b}, 12, pipelineWaitV1, 0, true)

@@ -172,8 +172,8 @@ func TestLowDifficultyRecoveryStepsCurrentLaneToFloor(t *testing.T) {
 		if !changed || math.Abs(got-want) > 0.0000001 {
 			t.Fatalf("recovery from %.8f = changed=%t pdiff=%.8f, want %.8f", assigned, changed, got, want)
 		}
-		if math.Abs(c.prevPdiff-assigned) > 0.0000001 {
-			t.Fatalf("previous pdiff = %.8f, want %.8f", c.prevPdiff, assigned)
+		if math.Abs(c.pdiff-got) > 0.0000001 {
+			t.Fatalf("current pdiff = %.8f, want new difficulty %.8f", c.pdiff, got)
 		}
 		assigned = got
 		return at.Add(minFastRetargetInterval)
