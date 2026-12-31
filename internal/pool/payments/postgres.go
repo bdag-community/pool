@@ -139,11 +139,12 @@ func walletLockKey(w WalletID) int64 {
 }
 
 type postgresFence struct {
-	journal     *PostgresJournal
-	conn        *pgxpool.Conn
-	wallet      WalletID
-	key         int64
-	maxEligible *uint64
+	journal         *PostgresJournal
+	conn            *pgxpool.Conn
+	wallet          WalletID
+	key             int64
+	maxEligible     *uint64
+	verifiedReverts []int64
 }
 
 func (s *PostgresJournal) Acquire(ctx context.Context, w WalletID) (Fence, error) {
@@ -220,13 +221,13 @@ func (f *postgresFence) live() error {
 	return nil
 }
 
-const intentColumns = `credit_id,chain_id::text,sender,credit_block_hash,recipient,amount::text,nonce::text,gas_price::text,raw_tx,tx_hash,created_at,state`
+const intentColumns = `credit_id,chain_id::text,sender,credit_block_hash,recipient,amount::text,nonce::text,gas_price::text,raw_tx,tx_hash,created_at,state,COALESCE(hold_reason,'')`
 
 func readIntent(row pgx.Row) (*Intent, string, error) {
 	var p Intent
 	var chain, amount, nonce, gas, state string
 	var sender, to, hash []byte
-	err := row.Scan(&p.Credit.ID, &chain, &sender, &p.Credit.BlockHash, &to, &amount, &nonce, &gas, &p.Raw, &hash, &p.CreatedAt, &state)
+	err := row.Scan(&p.Credit.ID, &chain, &sender, &p.Credit.BlockHash, &to, &amount, &nonce, &gas, &p.Raw, &hash, &p.CreatedAt, &state, &p.holdReason)
 	if err != nil {
 		return nil, "", err
 	}
@@ -275,7 +276,7 @@ func (f *postgresFence) PendingWindowV1(ctx context.Context) ([]Intent, error) {
 	if err := f.live(); err != nil {
 		return nil, err
 	}
-	rows, err := f.conn.Query(ctx, `SELECT `+intentColumns+` FROM pool_payments_v1.intents AS i WHERE chain_id=$1::numeric AND sender=$2 AND state<>'confirmed' ORDER BY i.nonce LIMIT $3`, strconv.FormatUint(f.wallet.ChainID, 10), f.wallet.Sender[:], pipelineWindowLimitV1+1)
+	rows, err := f.conn.Query(ctx, `SELECT `+intentColumns+` FROM pool_payments_v1.intents AS i WHERE chain_id=$1::numeric AND sender=$2 AND state<>'confirmed' AND NOT (state='held' AND credit_id=ANY(COALESCE($4::bigint[], '{}'))) ORDER BY i.nonce LIMIT $3`, strconv.FormatUint(f.wallet.ChainID, 10), f.wallet.Sender[:], pipelineWindowLimitV1+1, f.verifiedReverts)
 	if err != nil {
 		return nil, err
 	}
@@ -439,6 +440,9 @@ func (f *postgresFence) Hold(ctx context.Context, hash common.Hash, reason strin
 	if state == "confirmed" {
 		return errors.New("confirmed payment cannot be rewritten as held")
 	}
+	if state == "held" && (prior == nil || (*prior != reason && *prior != legacyRevertV1)) {
+		return errors.New("existing hold cannot be replaced automatically")
+	}
 	if state == "held" && prior != nil && *prior == reason {
 		return tx.Commit(ctx)
 	}
@@ -474,7 +478,7 @@ func (f *postgresFence) Confirm(ctx context.Context, p Intent, r *types.Receipt,
 		return false, errors.New("confirmation differs from durable signed intent")
 	}
 	var older bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pool_payments_v1.intents WHERE chain_id=$1::numeric AND sender=$2 AND state<>'confirmed' AND nonce<$3::numeric)`, strconv.FormatUint(f.wallet.ChainID, 10), f.wallet.Sender[:], strconv.FormatUint(p.Nonce, 10)).Scan(&older); err != nil || older {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pool_payments_v1.intents WHERE chain_id=$1::numeric AND sender=$2 AND state<>'confirmed' AND nonce<$3::numeric AND NOT (state='held' AND credit_id=ANY(COALESCE($4::bigint[], '{}'))))`, strconv.FormatUint(f.wallet.ChainID, 10), f.wallet.Sender[:], strconv.FormatUint(p.Nonce, 10), f.verifiedReverts).Scan(&older); err != nil || older {
 		return false, errors.New("earlier payout intent remains unconfirmed")
 	}
 	var recipient, amount, blockHash string

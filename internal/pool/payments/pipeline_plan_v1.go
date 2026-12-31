@@ -29,6 +29,7 @@ const (
 	pipelinePrepareV1
 	pipelineConfirmV1
 	pipelineBroadcastV1
+	pipelineRevertV1
 )
 
 type pipelineDecisionV1 struct {
@@ -98,7 +99,7 @@ func planPipelineV1(lastConfirmed *uint64, mined, pending uint64, items []pipeli
 			return wait, errors.New("canonical receipt has no confirmations")
 		}
 		if !item.Successful {
-			return wait, errors.New("canonical payout transaction failed")
+			held = true // only an earlier success or a proven first revert may advance
 		}
 	}
 	expectedMined := next
@@ -113,6 +114,9 @@ func planPipelineV1(lastConfirmed *uint64, mined, pending uint64, items []pipeli
 	}
 	if len(items) > 0 && items[0].Included && items[0].Canonical && items[0].Successful && items[0].Confirmations >= MinimumConfirmations {
 		return pipelineDecisionV1{Action: pipelineConfirmV1, Index: 0, Nonce: items[0].Nonce}, nil
+	}
+	if len(items) > 0 && items[0].Included && items[0].Canonical && !items[0].Successful && items[0].Confirmations >= MinimumConfirmations {
+		return pipelineDecisionV1{Action: pipelineRevertV1, Index: 0, Nonce: items[0].Nonce}, nil
 	}
 	if held {
 		return wait, nil

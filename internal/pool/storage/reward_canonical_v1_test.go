@@ -4,54 +4,91 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"testing"
-	"time"
-
 	"github.com/ethereum/go-ethereum/common"
+	"testing"
 )
 
-type rewardRPCStub map[string]interface{}
+type canonicalFixture struct {
+	obs             RewardObservationV1
+	mode            string
+	orders, heights int
+}
 
-func (s rewardRPCStub) CallContext(_ context.Context, out interface{}, method string, _ ...interface{}) error {
-	value, ok := s[method]
-	if !ok {
-		return errors.New("missing method")
+func (f *canonicalFixture) CallContext(ctx context.Context, dst interface{}, method string, args ...interface{}) error {
+	var value interface{}
+	o := f.obs
+	switch method {
+	case "eth_chainId":
+		value = "0x57c"
+		if f.mode == "network" {
+			value = "0x1"
+		}
+	case "eth_syncing":
+		value = f.mode == "sync"
+	case "getMainChainHeight":
+		f.heights++
+		value = 18
+		if f.mode == "shallow" || f.mode == "regress" && f.heights == 2 {
+			value = 17
+		}
+	case "getBlockhash":
+		f.orders++
+		value = o.NativeBlockHash.Hex()
+		if f.mode == "reorg" && f.orders == 2 {
+			value = common.Hash{}.Hex()
+		}
+	case "getStateRoot":
+		if len(args) != 2 || args[0] != int64(o.NativeOrder) || args[1] != true {
+			return errors.New("wrong order")
+		}
+		p := rewardNativeStateV1{Hash: o.NativeBlockHash, Order: o.NativeOrder, Height: o.NativeHeight, Valid: true, EVMRoot: o.EVMStateRoot, EVMHeight: o.EVMBlockNumber, EVMHead: o.EVMBlockHash}
+		switch f.mode {
+		case "invalid":
+			p.Valid = false
+		case "missing":
+			return errors.New("unavailable")
+		case "split":
+			p.EVMRoot[0] ^= 1
+		case "link":
+			p.EVMHead[0] ^= 1
+		case "order":
+			p.Order++
+		case "nativeHeight":
+			p.Height++
+		case "evmHeight":
+			p.EVMHeight++
+		}
+		value = p
+	case "eth_getBlockByNumber":
+		root := o.EVMStateRoot
+		if f.mode == "evm" {
+			root[0] ^= 1
+		}
+		value = map[string]interface{}{"number": "0x9", "hash": o.EVMBlockHash, "stateRoot": root}
+	default:
+		return errors.New("unsupported RPC")
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(data, out)
+	return json.Unmarshal(data, dst)
 }
-
-func TestMatureRewardVerifierChecksBothChains(t *testing.T) {
-	candidate := storageTestCandidate()
-	wallet := testRewardWallet(candidate)
-	obs := RewardObservationV1{NativeBlockHash: common.Hash(candidate.ExpectedBlockHash), NativeOrder: 4, NativeHeight: candidate.Height.Uint64(), EVMBlockHash: common.HexToHash("0x11"), EVMBlockNumber: 8, EVMStateRoot: common.HexToHash("0x12"), Wallet: wallet, SubsidyWei: "700", OtherFeesWei: "5", SelfPaidFeesWei: "2"}
-	native := rewardRPCStub{"getMainChainHeight": "4102", "getBlockhash": obs.NativeBlockHash.Hex()}
-	evm := rewardRPCStub{"eth_chainId": "0x57c", "eth_syncing": false, "eth_getBlockByNumber": map[string]interface{}{"hash": obs.EVMBlockHash.Hex(), "number": "0x8", "stateRoot": obs.EVMStateRoot.Hex()}}
-	verifier := RPCMatureRewardVerifierV1{Native: native, EVM: evm, Confirmations: 4096}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := verifier.VerifyMatureRewardV1(ctx, candidate, obs); err != nil {
-		t.Fatalf("valid mature reward: %v", err)
-	}
-	native["getMainChainHeight"] = "4101"
-	if err := verifier.VerifyMatureRewardV1(ctx, candidate, obs); err == nil {
-		t.Fatal("immature reward accepted")
-	}
-	native["getMainChainHeight"] = "4102"
-	native["getBlockhash"] = common.HexToHash("0x77").Hex()
-	if err := verifier.VerifyMatureRewardV1(ctx, candidate, obs); !errors.Is(err, ErrRewardEvidenceStale) {
-		t.Fatalf("changed native block not held as stale: %v", err)
-	}
-	native["getBlockhash"] = "malformed"
-	if err := verifier.VerifyMatureRewardV1(ctx, candidate, obs); err == nil || errors.Is(err, ErrRewardEvidenceStale) {
-		t.Fatalf("malformed native response misclassified: %v", err)
-	}
-	native["getBlockhash"] = obs.NativeBlockHash.Hex()
-	evm["eth_getBlockByNumber"] = map[string]interface{}{"hash": common.HexToHash("0x77").Hex(), "number": "0x8", "stateRoot": obs.EVMStateRoot.Hex()}
-	if err := verifier.VerifyMatureRewardV1(ctx, candidate, obs); !errors.Is(err, ErrRewardEvidenceStale) {
-		t.Fatalf("changed EVM block not held as stale: %v", err)
+func TestNativeEVMMaturityAgreement(t *testing.T) {
+	c := storageTestCandidate()
+	o := RewardObservationV1{NativeBlockHash: common.Hash(c.ExpectedBlockHash), NativeHeight: 7, NativeOrder: 11, EVMBlockNumber: 9, EVMBlockHash: common.HexToHash("0x01"), EVMStateRoot: common.HexToHash("0x02"), Wallet: common.BytesToAddress(c.HeaderBytes[148:168]), SubsidyWei: "25", OtherFeesWei: "10", SelfPaidFeesWei: "3"}
+	for _, mode := range []string{"good", "network", "sync", "shallow", "regress", "reorg", "invalid", "missing", "split", "link", "order", "nativeHeight", "evmHeight", "evm"} {
+		t.Run(mode, func(t *testing.T) {
+			r := &canonicalFixture{mode: mode, obs: o}
+			v := RPCMatureRewardVerifierV1{Native: r, EVM: r, Confirmations: 12}
+			id, err := v.VerifyMatureRewardIdentityV1(context.Background(), c, o)
+			if mode == "good" {
+				if err != nil || id != o.EVMBlockHash || r.orders != 2 || r.heights != 2 {
+					t.Fatal(id, err)
+				}
+			} else if err == nil {
+				t.Fatal("bad evidence passed")
+			}
+		})
 	}
 }

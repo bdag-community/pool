@@ -169,21 +169,23 @@ var (
 const defaultMaxInflightRequestsPerClient = 64
 
 type JobData struct {
-	Version         uint32
-	TxRoot          []byte
-	StateRoot       []byte
-	NBits           uint32
-	NetworkTarget   *big.Int
-	Height          []byte // Block height (LE)
-	CoinbaseAddress []byte
-	Reward          []byte    // LittleEndian uint64
-	BlockFees       []byte    // LittleEndian uint64
-	ParentHash      string    // normalized (no 0x, lowercase) previous hash
-	ParentBytes     []byte    // decoded previous hash bytes
-	NTime           uint32    // template curtime
-	CreatedAt       time.Time // when we created/stored this job
-	TemplateSeq     uint64
-	BackendName     string
+	ASICWorkTemplate *[32]byte // node-provided binding; nil retains legacy job construction
+	ASICWorkParent   *[32]byte // per-client work only; never used as the chain parent
+	Version          uint32
+	TxRoot           []byte
+	StateRoot        []byte
+	NBits            uint32
+	NetworkTarget    *big.Int
+	Height           []byte // Block height (LE)
+	CoinbaseAddress  []byte
+	Reward           []byte    // LittleEndian uint64
+	BlockFees        []byte    // LittleEndian uint64
+	ParentHash       string    // normalized (no 0x, lowercase) previous hash
+	ParentBytes      []byte    // decoded previous hash bytes
+	NTime            uint32    // template curtime
+	CreatedAt        time.Time // when we created/stored this job
+	TemplateSeq      uint64
+	BackendName      string
 	// Invalidation epochs captured when the job is issued. Do not remove these
 	// in favor of scanning acceptedJobs: that scan was observed to retain
 	// thousands of jobs and adds latency exactly when ASICs need new work after
@@ -196,9 +198,7 @@ type JobData struct {
 	SentAt                   time.Time
 	Extranonce1              [4]byte
 	// Difficulty snapshot for this job (VarDiff pdiff)
-	Difficulty float64
-	// Previous difficulty snapshot (for JS-style fallback)
-	PrevDiff       float64
+	Difficulty     float64
 	stale          atomic.Bool
 	invalidated    atomic.Bool
 	invalidatedAt  atomic.Int64
@@ -223,6 +223,9 @@ type stratumResponse struct {
 }
 
 type client struct {
+	wireMu   sync.Mutex
+	delivery clientDelivery
+
 	conn       net.Conn
 	rw         *bufio.ReadWriter
 	mu         sync.Mutex
@@ -234,7 +237,6 @@ type client struct {
 
 	diffMu                     sync.Mutex
 	pdiff                      float64 // current VarDiff difficulty
-	prevPdiff                  float64 // previous difficulty
 	windowStart                time.Time
 	windowShares               int
 	lastAdjust                 time.Time
@@ -295,8 +297,9 @@ type client struct {
 }
 
 type BlockTemplate struct {
-	Version int `json:"version"`
-	Parents []struct {
+	ASICWorkTemplate *string `json:"asic_work_template,omitempty"`
+	Version          int     `json:"version"`
+	Parents          []struct {
 		Data string `json:"data"`
 	} `json:"parents"`
 	TxRoot           string `json:"txroot"`

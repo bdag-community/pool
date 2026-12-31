@@ -98,7 +98,7 @@ func (s *PostgresStorage) verifyOrAllocateObservedRewardV1(ctx context.Context, 
 		return false, errors.New("reward observation digest differs")
 	}
 	var conflict bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pool_reward_observations_v1.conflicts WHERE NOT $2::boolean OR candidate_id=$1)`, id[:], s.bestEffortAccounting.Load()).Scan(&conflict); err != nil || (conflict && !s.bestEffortAccounting.Load()) {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pool_reward_observations_v1.conflicts WHERE NOT $2::boolean OR candidate_id=$1)`, id[:], s.bestEffortAccounting.Load()).Scan(&conflict); err != nil || conflict {
 		return false, errors.New("reward observation conflict held")
 	}
 	if fallbackReason != "" {
@@ -244,7 +244,7 @@ func verifyRewardAllocationV1(ctx context.Context, tx pgx.Tx, id [32]byte, walle
 	if err != nil || !matches {
 		return errors.New("existing reward allocation differs")
 	}
-	rows, err := tx.Query(ctx, `SELECT x.miner_address,x.work::text,x.amount_wei::text,c.block_hash,c.miner_address,c.amount::text,x.wallet FROM pool_reward_observations_v1.credit_bindings x JOIN public.credits c ON c.id=x.credit_id WHERE x.candidate_id=$1 ORDER BY x.miner_address`, id[:])
+	rows, err := tx.Query(ctx, `SELECT x.miner_address,x.work::text,x.amount_wei::text,c.block_hash,c.miner_address,c.amount::text,x.wallet FROM pool_reward_observations_v1.credit_bindings x JOIN public.credits c ON c.id=x.credit_id WHERE x.candidate_id=$1 ORDER BY x.miner_address COLLATE "C"`, id[:])
 	if err != nil {
 		return err
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log"
 	"math/big"
+	"net"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -23,8 +24,6 @@ var Diff1TargetPool = func() *big.Int {
 	n.SetString("00000000ffff0000000000000000000000000000000000000000000000000000", 16)
 	return n
 }()
-
-const ShareMultiplier = 65536.0 // scrypt share multiplier (2^16)
 
 var stratumWriteTimeout = 5 * time.Second
 
@@ -115,9 +114,15 @@ func writeJSONLine(c *client, b []byte) error {
 }
 
 func writeJSONLineWithTimeout(c *client, b []byte, timeout time.Duration) error {
+	// A blocked device must not pin the state lock consulted by health readers.
+	c.wireMu.Lock()
+	defer c.wireMu.Unlock()
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
 	if c.conn != nil {
 		if timeout <= 0 {
 			timeout = stratumWriteTimeout
@@ -143,7 +148,9 @@ func writeJSONLineWithTimeout(c *client, b []byte, timeout time.Duration) error 
 
 func markClientClosedAfterWriteError(c *client, action string, err error) {
 	log.Printf("[%s] %s error: %v", c.addr, action, err)
+	c.mu.Lock()
 	c.closed = true
+	c.mu.Unlock()
 	if c.conn != nil {
 		_ = c.conn.Close()
 	}

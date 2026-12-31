@@ -209,3 +209,25 @@ func strictResponseObjectV1(fields map[string]string) string {
 	b.WriteString(`}}`)
 	return b.String()
 }
+
+func TestFreezeRetainsAssignedASICFormat(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		header := make([]byte, frozenHeaderBytesV1)
+		header[176] = 0x0a
+		job := &JobData{ParentBytes: make([]byte, 32), Height: make([]byte, 8),
+			BackendName: "node", Extranonce1: [4]byte{1, 2, 3, 4}}
+		var want [4]byte
+		if active {
+			job.ASICWorkParent = new([32]byte)
+			want = job.Extranonce1
+			copy(header[177:181], want[:])
+		}
+		c, err := freezeBlockCandidateV1(job, header, make([]byte, 4), make([]byte, 32), big.NewInt(1043))
+		if err != nil {
+			t.Fatalf("active=%v: %v", active, err)
+		}
+		if !bytes.Equal(c.HeaderBytes[177:181], want[:]) {
+			t.Fatalf("active=%v: wrong immutable assignment", active)
+		}
+	}
+}

@@ -159,8 +159,20 @@ func freezeBlockCandidateV1(job *JobData, header, extraNonce2, sharePowHash []by
 	if job.BackendName == "" || !submissionBackendIDPatternV1.MatchString(job.BackendName) {
 		return candidate, fmt.Errorf("invalid candidate backend %q", job.BackendName)
 	}
-	if header[176] != 0x0a || !bytes.Equal(header[177:181], []byte{0, 0, 0, 0}) {
+	if header[176] != 0x0a {
 		return candidate, errors.New("invalid BlockDAG PoW header marker")
+	}
+	// Validate against the issued job, not the newest block template.
+	// Legacy jobs keep the zero marker even when a later job is activated.
+	var assignedPrefix [4]byte
+	if job.ASICWorkParent != nil {
+		assignedPrefix = job.Extranonce1
+		if assignedPrefix == ([4]byte{}) {
+			return candidate, errors.New("activated BlockDAG job has no assigned prefix")
+		}
+	}
+	if !bytes.Equal(header[177:181], assignedPrefix[:]) {
+		return candidate, errors.New("candidate worker prefix does not match the issued job")
 	}
 	candidate.ChainID = new(big.Int).Set(chainID)
 	copy(candidate.HeaderBytes[:], header)

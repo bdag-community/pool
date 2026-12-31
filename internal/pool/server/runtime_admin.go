@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -16,13 +18,34 @@ func runtimeAdminEnabled() bool {
 	return raw == "1" || raw == "true" || raw == "yes"
 }
 
-func requestFromLocalNetwork(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
+// The metrics listener can be reached over a private network. Administration
+// requires independent, operator-provisioned credentials on a direct local connection.
+func authorizeRuntimeAdmin(r *http.Request) bool {
+	if !runtimeAdminEnabled() || !requestFromLoopback(r) || len(r.Header.Values("Authorization")) != 1 || len(r.Header.Values("Origin")) > 0 {
+		return false
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+	file := os.Getenv("POOL_RUNTIME_ADMIN_TOKEN_FILE")
+	if file == "" {
+		file = "/run/secrets/pool-runtime-admin"
+	}
+	f, e := os.Open(file)
+	if e != nil {
+		return false
+	}
+	defer f.Close()
+	fi, e := f.Stat()
+	if e != nil || !fi.Mode().IsRegular() || fi.Size() > 513 || fi.Mode().Perm()&0022 != 0 {
+		return false
+	}
+	b, e := io.ReadAll(io.LimitReader(f, 514))
+	if e != nil || len(b) > 513 {
+		return false
+	}
+	token := strings.TrimSuffix(string(b), "\n")
+	if len(token) < 32 || len(token) > 512 || strings.IndexFunc(token, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) == 1
 }
 
 func requestFromLoopback(r *http.Request) bool {
@@ -41,7 +64,7 @@ func writeSubmissionDrainJSON(w http.ResponseWriter, status int, report submissi
 }
 
 func handleSubmissionDrainAdmin(w http.ResponseWriter, r *http.Request) {
-	if !runtimeAdminEnabled() || !requestFromLoopback(r) {
+	if !authorizeRuntimeAdmin(r) {
 		http.NotFound(w, r)
 		return
 	}
@@ -65,7 +88,7 @@ func handleSubmissionDrainAdmin(w http.ResponseWriter, r *http.Request) {
 		wait := defaultSubmissionDrainWait
 		if raw := strings.TrimSpace(r.URL.Query().Get("timeout_ms")); raw != "" {
 			ms, err := strconv.Atoi(raw)
-			if err != nil || time.Duration(ms)*time.Millisecond < minimumSubmissionDrainWait || time.Duration(ms)*time.Millisecond > maximumSubmissionDrainWait {
+			if err != nil || ms < int(minimumSubmissionDrainWait/time.Millisecond) || ms > int(maximumSubmissionDrainWait/time.Millisecond) {
 				http.Error(w, "timeout_ms must be between 100 and 600000", http.StatusBadRequest)
 				return
 			}
@@ -105,7 +128,7 @@ func handleSubmissionDrainAdmin(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleTemplateTTLRefreshAdmin(w http.ResponseWriter, r *http.Request) {
-	if !runtimeAdminEnabled() || !requestFromLocalNetwork(r) {
+	if !authorizeRuntimeAdmin(r) {
 		http.NotFound(w, r)
 		return
 	}
@@ -116,7 +139,7 @@ func handleTemplateTTLRefreshAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 	raw := strings.TrimSpace(r.URL.Query().Get("ms"))
 	ms, err := strconv.Atoi(raw)
-	if err != nil || ms <= 0 {
+	if err != nil || ms <= 0 || uint64(ms) > uint64((1<<63-1)/time.Millisecond) {
 		http.Error(w, "invalid ms", http.StatusBadRequest)
 		return
 	}
@@ -131,7 +154,7 @@ func handleTemplateTTLRefreshAdmin(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleBlockCandidateJobAgeAdmin(w http.ResponseWriter, r *http.Request) {
-	if !runtimeAdminEnabled() || !requestFromLocalNetwork(r) {
+	if !authorizeRuntimeAdmin(r) {
 		http.NotFound(w, r)
 		return
 	}
@@ -142,7 +165,7 @@ func handleBlockCandidateJobAgeAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 	raw := strings.TrimSpace(r.URL.Query().Get("ms"))
 	ms, err := strconv.Atoi(raw)
-	if err != nil || ms < 0 {
+	if err != nil || ms < 0 || uint64(ms) > uint64((1<<63-1)/time.Millisecond) {
 		http.Error(w, "invalid ms", http.StatusBadRequest)
 		return
 	}
@@ -156,7 +179,7 @@ func handleBlockCandidateJobAgeAdmin(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleAllowMultipleBlockCandidatesAdmin(w http.ResponseWriter, r *http.Request) {
-	if !runtimeAdminEnabled() || !requestFromLocalNetwork(r) {
+	if !authorizeRuntimeAdmin(r) {
 		http.NotFound(w, r)
 		return
 	}

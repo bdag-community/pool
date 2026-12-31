@@ -31,11 +31,11 @@ type rewardRuntime struct {
 	cancel           context.CancelFunc
 }
 
-// newRewardRuntime is enabled only when the dedicated node socket is
-// configured. It never installs a signer in the Stratum process.
+// A shared pool requires the durable reward service before accepting work.
+// The Stratum process never holds a signer.
 func newRewardRuntime(cfg Config, pg *storage.PostgresStorage, chainID *big.Int, backend string) (*rewardRuntime, error) {
-	if strings.TrimSpace(cfg.RewardIPCPath) == "" {
-		return nil, nil
+	if strings.TrimSpace(cfg.RewardIPCPath) == "" || pg == nil {
+		return nil, errors.New("shared pool requires durable accounting and a reward IPC socket")
 	}
 	if !filepath.IsAbs(cfg.RewardIPCPath) || filepath.Clean(cfg.RewardIPCPath) != cfg.RewardIPCPath || cfg.RPCURL == "" || cfg.RewardEVMRPCURL == "" || chainID == nil || chainID.Cmp(big.NewInt(1404)) != 0 || strings.TrimSpace(cfg.PoolPrivateKey) != "" {
 		return nil, errors.New("durable reward configuration is incomplete")

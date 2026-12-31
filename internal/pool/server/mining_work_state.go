@@ -26,11 +26,8 @@ var (
 	backendJobInvalidationEpochs sync.Map // backend name(string) -> *atomic.Uint64
 	lastBlockMarkCleanupUnix     atomic.Int64
 	templateSeqCounter           atomic.Uint64
-	// jobHealthPublicationMu makes a template publication atomic from the
-	// health endpoint's point of view. A clean publication invalidates the old
-	// jobs before replacing each client's current job; without this boundary a
-	// health scrape can observe the intentionally mixed intermediate state and
-	// report every productive ASIC as stale or invalidated.
+	// Keep parent, invalidation and enqueue atomic for health readers.
+	broadcastSnapshotMu    sync.RWMutex
 	jobHealthPublicationMu sync.RWMutex
 
 	parentMu   sync.Mutex
@@ -96,12 +93,16 @@ func (miningWorkState) rangeAcceptedJobs(fn func(key string, job *JobData) bool)
 }
 
 func (miningWorkState) rememberLatestBroadcast(baseNotify []interface{}, baseJob *JobData, seq uint64) {
+	broadcastSnapshotMu.Lock()
+	defer broadcastSnapshotMu.Unlock()
 	lastSeq.Store(seq)
 	lastBaseJobVal.Store(baseJob)
 	lastBaseNotifyVal.Store(baseNotify)
 }
 
 func (miningWorkState) latestBroadcast() ([]interface{}, *JobData, uint64) {
+	broadcastSnapshotMu.RLock()
+	defer broadcastSnapshotMu.RUnlock()
 	baseNotify, _ := lastBaseNotifyVal.Load().([]interface{})
 	baseJob, _ := lastBaseJobVal.Load().(*JobData)
 	return baseNotify, baseJob, lastSeq.Load()

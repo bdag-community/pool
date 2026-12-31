@@ -51,22 +51,11 @@ func (v RPCMatureRewardVerifierV1) VerifyMatureRewardIdentityV1(ctx context.Cont
 	if err := v.EVM.CallContext(ctx, &syncing, "eth_syncing"); err != nil || string(syncing) != "false" {
 		return common.Hash{}, errors.New("reward EVM chain is syncing or unknown")
 	}
-	var rawHeight json.RawMessage
-	if err := v.Native.CallContext(ctx, &rawHeight, "getMainChainHeight"); err != nil {
-		return common.Hash{}, errors.New("reward native height unavailable")
-	}
-	heightText := strings.TrimSpace(string(rawHeight))
-	if strings.HasPrefix(heightText, `"`) {
-		if err := json.Unmarshal(rawHeight, &heightText); err != nil {
-			return common.Hash{}, errors.New("reward native height invalid")
-		}
-	}
-	height, err := strconv.ParseUint(heightText, 10, 64)
-	if err != nil || strconv.FormatUint(height, 10) != heightText || height < obs.NativeHeight || height-obs.NativeHeight < v.Confirmations-1 {
-		return common.Hash{}, errors.New("reward has not reached native maturity")
+	if err := v.checkRewardMaturity(ctx, obs); err != nil {
+		return common.Hash{}, err
 	}
 	var ordered string
-	if err = v.Native.CallContext(ctx, &ordered, "getBlockhash", int64(obs.NativeOrder)); err != nil {
+	if err := v.Native.CallContext(ctx, &ordered, "getBlockhash", int64(obs.NativeOrder)); err != nil {
 		return common.Hash{}, errors.New("reward native ordered block unavailable")
 	}
 	orderedBytes, err := hexutil.Decode(ordered)
@@ -76,7 +65,7 @@ func (v RPCMatureRewardVerifierV1) VerifyMatureRewardIdentityV1(ctx context.Cont
 	if common.BytesToHash(orderedBytes) != obs.NativeBlockHash {
 		if v.RecoveryDirectory != "" {
 			if identity, recoveryErr := v.verifyReorderedRewardV1(ctx, candidate, obs); recoveryErr == nil {
-				return identity, nil
+				return identity, v.checkRewardMaturity(ctx, obs)
 			}
 		}
 		return common.Hash{}, ErrRewardEvidenceStale
@@ -95,14 +84,42 @@ func (v RPCMatureRewardVerifierV1) VerifyMatureRewardIdentityV1(ctx context.Cont
 	if block.Hash != obs.EVMBlockHash || uint64(block.Number) != obs.EVMBlockNumber || block.StateRoot != obs.EVMStateRoot {
 		if v.RecoveryDirectory != "" {
 			if identity, recoveryErr := v.verifyReorderedRewardV1(ctx, candidate, obs); recoveryErr == nil {
-				return identity, nil
+				return identity, v.checkRewardMaturity(ctx, obs)
 			}
 		}
+		return common.Hash{}, ErrRewardEvidenceStale
+	}
+	// The canonical native and EVM observations must be a single pair.
+	// Two individually valid blocks can still refer to different orders.
+	var pair rewardNativeStateV1
+	if err = v.Native.CallContext(ctx, &pair, "getStateRoot", int64(obs.NativeOrder), true); err != nil {
+		return common.Hash{}, errors.New("paired reward state unavailable")
+	}
+	if !pair.Valid || pair.Order != obs.NativeOrder || pair.Height != obs.NativeHeight || pair.Hash != obs.NativeBlockHash || pair.EVMHeight != obs.EVMBlockNumber || pair.EVMHead != obs.EVMBlockHash || pair.EVMRoot != obs.EVMStateRoot {
 		return common.Hash{}, ErrRewardEvidenceStale
 	}
 	var orderedAfter string
 	if err = v.Native.CallContext(ctx, &orderedAfter, "getBlockhash", int64(obs.NativeOrder)); err != nil || orderedAfter != ordered {
 		return common.Hash{}, errors.New("reward native order changed during verification")
 	}
-	return obs.EVMBlockHash, nil
+	return obs.EVMBlockHash, v.checkRewardMaturity(ctx, obs)
+}
+
+func (v RPCMatureRewardVerifierV1) checkRewardMaturity(ctx context.Context, obs RewardObservationV1) error {
+	var err error
+	var rawHeight json.RawMessage
+	if err := v.Native.CallContext(ctx, &rawHeight, "getMainChainHeight"); err != nil {
+		return errors.New("reward native height unavailable")
+	}
+	heightText := strings.TrimSpace(string(rawHeight))
+	if strings.HasPrefix(heightText, `"`) {
+		if err := json.Unmarshal(rawHeight, &heightText); err != nil {
+			return errors.New("reward native height invalid")
+		}
+	}
+	height, err := strconv.ParseUint(heightText, 10, 64)
+	if err != nil || strconv.FormatUint(height, 10) != heightText || height < obs.NativeHeight || height-obs.NativeHeight < v.Confirmations-1 {
+		return errors.New("reward has not reached native maturity")
+	}
+	return nil
 }

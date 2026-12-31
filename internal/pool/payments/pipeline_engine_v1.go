@@ -26,10 +26,6 @@ type pipelinePendingNetworkV1 interface {
 // 12-confirmation payment rule as the serial engine. Once every earlier
 // transaction is included canonically, it may send the next durable nonce.
 func (e *Engine) pipelineStepV1(ctx context.Context, fence pipelineFenceV1, anchor *HistoryCheckpoint, maxEligibleHeight uint64) (Result, error) {
-	intents, err := fence.PendingWindowV1(ctx)
-	if err != nil {
-		return Result{State: "awaiting_pipeline_evidence"}, err
-	}
 	last, err := fence.LastConfirmedNonce(ctx)
 	if err != nil {
 		return Result{}, err
@@ -37,6 +33,31 @@ func (e *Engine) pipelineStepV1(ctx context.Context, fence pipelineFenceV1, anch
 	head, err := e.Network.Header(ctx, nil)
 	if err != nil || head == nil || head.Number == nil || !head.Number.IsUint64() {
 		return Result{State: "awaiting_pipeline_evidence"}, errors.New("canonical payout head unavailable")
+	}
+	var reverts []Intent
+	if rf, ok := fence.(revertedFenceV1); ok {
+		rf.setReverified(nil)
+		defer rf.setReverified(nil)
+		reverts, err = rf.revertedIntents(ctx)
+		if err != nil {
+			return Result{State: "awaiting_revert_evidence"}, err
+		}
+		if err = e.verifyReverted(ctx, reverts, head); err != nil {
+			return Result{State: "awaiting_revert_evidence"}, err
+		}
+		ids := make([]int64, 0, len(reverts))
+		for _, p := range reverts {
+			ids = append(ids, p.Credit.ID)
+		}
+		rf.setReverified(ids)
+	}
+	last, reserve, err := advanceRevertsV1(last, reverts)
+	if err != nil {
+		return Result{State: "awaiting_nonce_evidence"}, err
+	}
+	intents, err := fence.PendingWindowV1(ctx)
+	if err != nil {
+		return Result{State: "awaiting_pipeline_evidence"}, err
 	}
 	type includedReceipt struct {
 		receipt *types.Receipt
@@ -69,13 +90,21 @@ func (e *Engine) pipelineStepV1(ctx context.Context, fence pipelineFenceV1, anch
 		if head.Number.Cmp(r.BlockNumber) < 0 {
 			return Result{State: "awaiting_pipeline_evidence"}, errors.New("pipeline receipt is ahead of current head")
 		}
-		if r.Status != types.ReceiptStatusSuccessful {
-			if err = fence.Hold(ctx, intent.Hash, "canonical transaction reverted; credit remains unpaid"); err != nil {
-				return Result{State: "held"}, err
-			}
-			return Result{State: "held", CreditID: intent.Credit.ID, Hash: intent.Hash}, errors.New("canonical pipeline payout reverted")
+		if r.Status != types.ReceiptStatusFailed && r.Status != types.ReceiptStatusSuccessful || len(r.PostState) != 0 {
+			return Result{State: "awaiting_pipeline_evidence"}, errors.New("ambiguous receipt status")
 		}
-		observed[i].Included, observed[i].Canonical, observed[i].Successful = true, true, true
+		if r.Status == types.ReceiptStatusFailed {
+			if intent.Held && intent.holdReason != legacyRevertV1 {
+				return Result{State: "held"}, errors.New("preserve existing payout hold")
+			}
+			if !intent.Held && !e.PreviewPipeline {
+				if err = fence.Hold(ctx, intent.Hash, legacyRevertV1); err != nil {
+					return Result{State: "held"}, err
+				}
+				observed[i].Held = true
+			}
+		}
+		observed[i].Included, observed[i].Canonical, observed[i].Successful = true, true, r.Status == types.ReceiptStatusSuccessful
 		observed[i].Confirmations = head.Number.Uint64() - r.BlockNumber.Uint64() + 1
 		evidence[i] = includedReceipt{receipt: r, header: canonical}
 	}
@@ -124,6 +153,15 @@ func (e *Engine) pipelineStepV1(ctx context.Context, fence pipelineFenceV1, anch
 		if err := e.recheckHistoryAnchor(ctx, fence, anchor); err != nil {
 			return err
 		}
+		if len(reverts) > 0 {
+			tip, err := e.Network.Header(ctx, nil)
+			if err != nil {
+				return err
+			}
+			if err = e.verifyReverted(ctx, reverts, tip); err != nil {
+				return err
+			}
+		}
 		for _, proof := range evidence {
 			if proof.receipt == nil {
 				continue
@@ -141,6 +179,32 @@ func (e *Engine) pipelineStepV1(ctx context.Context, fence pipelineFenceV1, anch
 			return Result{State: "pipeline_preview_wait"}, nil
 		}
 		return Result{State: "awaiting_confirmation"}, nil
+	case pipelineRevertV1:
+		intent, proof := intents[0], evidence[0]
+		if e.PreviewPipeline {
+			return Result{State: "pipeline_preview_revert", CreditID: intent.Credit.ID, Hash: intent.Hash}, nil
+		}
+		if err = recheck(); err != nil {
+			return Result{State: "awaiting_pipeline_evidence"}, err
+		}
+		latest, err := e.Network.Header(ctx, nil)
+		if err != nil {
+			return Result{State: "awaiting_pipeline_evidence"}, err
+		}
+		intent.Held = true
+		intent.holdReason = revertReasonV1(proof.receipt)
+		if err = e.verifyReverted(ctx, []Intent{intent}, latest); err != nil {
+			return Result{State: "awaiting_revert_evidence"}, err
+		}
+		minedAgain, mErr := e.Network.MinedNonce(ctx, e.Wallet.Sender)
+		pendingAgain, pErr := e.Network.PendingNonce(ctx, e.Wallet.Sender)
+		if mErr != nil || pErr != nil || minedAgain != mined || pendingAgain != pending || mined <= intent.Nonce {
+			return Result{State: "awaiting_nonce_evidence"}, errors.New("revert nonce changed")
+		}
+		if err = fence.Hold(ctx, intent.Hash, intent.holdReason); err != nil {
+			return Result{State: "held"}, err
+		}
+		return Result{State: "reverted_credit_reserved", CreditID: intent.Credit.ID, Hash: intent.Hash}, nil
 	case pipelineConfirmV1:
 		intent, proof := intents[decision.Index], evidence[decision.Index]
 		if err = recheck(); err != nil {
@@ -163,6 +227,11 @@ func (e *Engine) pipelineStepV1(ctx context.Context, fence pipelineFenceV1, anch
 		if err = recheck(); err != nil {
 			return Result{State: "awaiting_pipeline_evidence"}, err
 		}
+		if scoped, ok := fence.(*walletScopedFence); ok {
+			if err = scoped.verify(ctx, intent.Credit); err != nil {
+				return Result{State: "credit_integrity_held"}, err
+			}
+		}
 		currentMined, minedErr := e.Network.MinedNonce(ctx, e.Wallet.Sender)
 		currentPending, pendingErr := e.Network.PendingNonce(ctx, e.Wallet.Sender)
 		if minedErr != nil || pendingErr != nil || currentMined != mined || currentPending != pending || verifyPending() != nil {
@@ -176,13 +245,13 @@ func (e *Engine) pipelineStepV1(ctx context.Context, fence pipelineFenceV1, anch
 		}
 		return Result{State: "awaiting_confirmation", CreditID: intent.Credit.ID, Hash: intent.Hash}, nil
 	case pipelinePrepareV1:
-		return e.preparePipelineIntentV1(ctx, fence, decision.Nonce, maxEligibleHeight, recheck)
+		return e.preparePipelineIntentV1(ctx, fence, decision.Nonce, maxEligibleHeight, reserve, recheck)
 	default:
 		return Result{}, errors.New("unsupported payout pipeline action")
 	}
 }
 
-func (e *Engine) preparePipelineIntentV1(ctx context.Context, fence pipelineFenceV1, nonce, maxHeight uint64, recheck func() error) (Result, error) {
+func (e *Engine) preparePipelineIntentV1(ctx context.Context, fence pipelineFenceV1, nonce, maxHeight uint64, reserve *big.Int, recheck func() error) (Result, error) {
 	zeros, err := fence.SatisfyZeroCredits(ctx, maxHeight)
 	if err != nil {
 		return Result{State: "credit_integrity_held"}, err
@@ -206,6 +275,7 @@ func (e *Engine) preparePipelineIntentV1(ctx context.Context, fence pipelineFenc
 		return Result{}, errors.New("payout balance unavailable")
 	}
 	required := new(big.Int).Add(credit.Amount, new(big.Int).Mul(gasPrice, big.NewInt(21000)))
+	required.Add(required, reserve)
 	if balance.Cmp(required) < 0 {
 		return Result{State: "awaiting_funds", CreditID: credit.ID}, nil
 	}
@@ -244,6 +314,11 @@ func (e *Engine) preparePipelineIntentV1(ctx context.Context, fence pipelineFenc
 	}
 	if err = recheck(); err != nil {
 		return Result{State: "awaiting_pipeline_evidence", CreditID: credit.ID, Hash: intent.Hash}, err
+	}
+	if scoped, ok := fence.(*walletScopedFence); ok {
+		if err = scoped.verify(ctx, intent.Credit); err != nil {
+			return Result{State: "credit_integrity_held"}, err
+		}
 	}
 	mined, err = e.Network.MinedNonce(ctx, e.Wallet.Sender)
 	if err != nil || mined != nonce {

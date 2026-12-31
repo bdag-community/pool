@@ -960,3 +960,28 @@ func TestSubmissionStorageFaultBoundariesBeforeAndAfter(t *testing.T) {
 		}
 	}
 }
+
+func TestFrozenCandidateAssignedPrefixRecovery(t *testing.T) {
+	c := storageTestCandidate()
+	copy(c.HeaderBytes[177:181], []byte{1, 2, 3, 4})
+	first := blake2b.Sum256(c.HeaderBytes[:])
+	c.ExpectedBlockHash = blake2b.Sum256(first[:])
+	c.CandidateID = candidateIDForHashV1(c.ExpectedBlockHash)
+	var err error
+	c.FrozenPayload, err = encodeFrozenCandidateJournalV1(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.FrozenDigest = sha256.Sum256(c.FrozenPayload)
+	if err := validateFrozenCandidate(c); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := decodeFrozenRecoveryCandidateV1(c.FrozenPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.HeaderBytes != c.HeaderBytes || recovered.CandidateID != c.CandidateID ||
+		recovered.FrozenDigest != c.FrozenDigest {
+		t.Fatal("frozen assignment or identity changed on recovery")
+	}
+}

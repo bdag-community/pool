@@ -69,7 +69,7 @@ func (f *walletScopedFence) verify(ctx context.Context, credit Credit) error {
 		return err
 	}
 	var match bool
-	err := f.raw.conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pool_reward_observations_v1.credit_bindings x JOIN pool_reward_observations_v1.allocations a USING(candidate_id) JOIN pool_reward_observations_v1.observations o USING(candidate_id) JOIN public.credits c ON c.id=x.credit_id WHERE x.credit_id=$1 AND x.wallet=$2 AND a.wallet=$2 AND o.wallet=$2 AND x.miner_address=$3 AND x.amount_wei=$4::numeric AND c.miner_address=x.miner_address AND c.amount=x.amount_wei AND c.block_hash=$5 AND c.block_hash=encode(o.native_block_hash,'hex') AND ($6::boolean OR NOT EXISTS(SELECT 1 FROM pool_reward_observations_v1.conflicts)))`, credit.ID, f.raw.wallet.Sender[:], credit.Recipient.Hex(), credit.Amount.String(), credit.BlockHash, f.bestEffort).Scan(&match)
+	err := f.raw.conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pool_reward_observations_v1.credit_bindings x JOIN pool_reward_observations_v1.allocations a USING(candidate_id) JOIN pool_reward_observations_v1.observations o USING(candidate_id) JOIN public.credits c ON c.id=x.credit_id WHERE x.credit_id=$1 AND x.wallet=$2 AND a.wallet=$2 AND o.wallet=$2 AND x.miner_address=$3 AND x.amount_wei=$4::numeric AND c.miner_address=x.miner_address AND c.amount=x.amount_wei AND c.block_hash=$5 AND c.block_hash=encode(o.native_block_hash,'hex') AND NOT EXISTS(SELECT 1 FROM pool_reward_observations_v1.conflicts f WHERE NOT $6::boolean OR f.candidate_id=x.candidate_id))`, credit.ID, f.raw.wallet.Sender[:], credit.Recipient.Hex(), credit.Amount.String(), credit.BlockHash, f.bestEffort).Scan(&match)
 	if err != nil || !match {
 		return errors.New("credit does not belong to the reward wallet")
 	}
@@ -110,7 +110,7 @@ func (f *walletScopedFence) NextCredit(ctx context.Context, max uint64) (*Credit
 	f.raw.maxEligible = &max
 	var credit Credit
 	var recipient, amount string
-	err := f.raw.conn.QueryRow(ctx, `SELECT c.id,c.block_hash,c.miner_address,c.amount::text FROM pool_reward_observations_v1.credit_bindings x JOIN public.credits c ON c.id=x.credit_id JOIN public.blocks b ON b.hash=c.block_hash WHERE x.wallet=$1 AND c.is_paid=FALSE AND c.amount>0 AND b.status='MATURE' AND b.height<=$2::numeric AND NOT EXISTS(SELECT 1 FROM pool_payments_v1.intents p WHERE p.credit_id=c.id) ORDER BY b.height,c.id LIMIT 1`, f.raw.wallet.Sender[:], strconv.FormatUint(max, 10)).Scan(&credit.ID, &credit.BlockHash, &recipient, &amount)
+	err := f.raw.conn.QueryRow(ctx, `SELECT c.id,c.block_hash,c.miner_address,c.amount::text FROM pool_reward_observations_v1.credit_bindings x JOIN public.credits c ON c.id=x.credit_id JOIN public.blocks b ON b.hash=c.block_hash WHERE x.wallet=$1 AND c.is_paid=FALSE AND c.amount>0 AND b.status='MATURE' AND b.height<=$2::numeric AND NOT EXISTS(SELECT 1 FROM pool_payments_v1.intents p WHERE p.credit_id=c.id) AND NOT EXISTS(SELECT 1 FROM pool_reward_observations_v1.conflicts f WHERE f.candidate_id=x.candidate_id) ORDER BY b.height,c.id LIMIT 1`, f.raw.wallet.Sender[:], strconv.FormatUint(max, 10)).Scan(&credit.ID, &credit.BlockHash, &recipient, &amount)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

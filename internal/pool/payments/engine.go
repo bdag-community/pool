@@ -33,14 +33,15 @@ type Credit struct {
 }
 
 type Intent struct {
-	Wallet    WalletID
-	Credit    Credit
-	Nonce     uint64
-	GasPrice  *big.Int
-	Raw       []byte // Durable signed bytes. Never a private key.
-	Hash      common.Hash
-	CreatedAt time.Time
-	Held      bool
+	Wallet     WalletID
+	Credit     Credit
+	Nonce      uint64
+	GasPrice   *big.Int
+	Raw        []byte // Durable signed bytes. Never a private key.
+	Hash       common.Hash
+	CreatedAt  time.Time
+	Held       bool
+	holdReason string
 }
 
 // Journal's fence must be a live database-session fence, not a file/lease whose
