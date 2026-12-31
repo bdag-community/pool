@@ -3,15 +3,32 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
+// Use a private per-test token file, matching the production runtime guard.
+func setupRuntimeAdminTest(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "admin")
+	token := strings.Repeat("ab", 32)
+	if err := os.WriteFile(path, []byte(token+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("POOL_RUNTIME_ADMIN_TOKEN_FILE", path)
+	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "true")
+	return "Bearer " + token
+}
+
 func TestTemplateTTLRefreshAdminDisabledByDefault(t *testing.T) {
+	auth := setupRuntimeAdminTest(t)
 	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "")
 	req := httptest.NewRequest(http.MethodPost, "/admin/template-ttl-refresh?ms=2000", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", auth)
 	rec := httptest.NewRecorder()
 
 	handleTemplateTTLRefreshAdmin(rec, req)
@@ -27,9 +44,10 @@ func TestTemplateTTLRefreshAdminUpdatesOverride(t *testing.T) {
 		templateTTLRefreshOverride.Store(previousOverride)
 	})
 	templateTTLRefreshOverride.Store(0)
-	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "true")
+	auth := setupRuntimeAdminTest(t)
 	req := httptest.NewRequest(http.MethodPost, "/admin/template-ttl-refresh?ms=2000", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", auth)
 	rec := httptest.NewRecorder()
 
 	handleTemplateTTLRefreshAdmin(rec, req)
@@ -46,9 +64,10 @@ func TestTemplateTTLRefreshAdminUpdatesOverride(t *testing.T) {
 }
 
 func TestTemplateTTLRefreshAdminRequiresPost(t *testing.T) {
-	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "true")
+	auth := setupRuntimeAdminTest(t)
 	req := httptest.NewRequest(http.MethodGet, "/admin/template-ttl-refresh?ms=2000", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", auth)
 	rec := httptest.NewRecorder()
 
 	handleTemplateTTLRefreshAdmin(rec, req)
@@ -66,9 +85,10 @@ func TestBlockCandidateJobAgeAdminUpdatesOverride(t *testing.T) {
 		blockCandidateJobAgeOverrideEnabled.Store(previousEnabled)
 	})
 	setBlockCandidateJobAgeOverride(-time.Millisecond)
-	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "true")
+	auth := setupRuntimeAdminTest(t)
 	req := httptest.NewRequest(http.MethodPost, "/admin/block-candidate-job-age?ms=2500", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", auth)
 	rec := httptest.NewRecorder()
 
 	handleBlockCandidateJobAgeAdmin(rec, req)
@@ -91,9 +111,10 @@ func TestBlockCandidateJobAgeAdminAllowsDisable(t *testing.T) {
 		blockCandidateJobAgeOverrideMS.Store(previousMS)
 		blockCandidateJobAgeOverrideEnabled.Store(previousEnabled)
 	})
-	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "true")
+	auth := setupRuntimeAdminTest(t)
 	req := httptest.NewRequest(http.MethodPost, "/admin/block-candidate-job-age?ms=0", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", auth)
 	rec := httptest.NewRecorder()
 
 	handleBlockCandidateJobAgeAdmin(rec, req)
@@ -114,9 +135,10 @@ func TestAllowMultipleBlockCandidatesAdminUpdatesOverride(t *testing.T) {
 		allowMultipleBlockOverrideEnabled.Store(previousEnabled)
 	})
 	setAllowMultipleBlockCandidatesOverride(false, false)
-	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "true")
+	auth := setupRuntimeAdminTest(t)
 	req := httptest.NewRequest(http.MethodPost, "/admin/allow-multiple-block-candidates?enabled=true", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", auth)
 	rec := httptest.NewRecorder()
 
 	handleAllowMultipleBlockCandidatesAdmin(rec, req)
@@ -140,9 +162,10 @@ func TestAllowMultipleBlockCandidatesAdminReset(t *testing.T) {
 		allowMultipleBlockOverrideEnabled.Store(previousEnabled)
 	})
 	setAllowMultipleBlockCandidatesOverride(true, true)
-	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "true")
+	auth := setupRuntimeAdminTest(t)
 	req := httptest.NewRequest(http.MethodPost, "/admin/allow-multiple-block-candidates?enabled=reset", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", auth)
 	rec := httptest.NewRecorder()
 
 	handleAllowMultipleBlockCandidatesAdmin(rec, req)

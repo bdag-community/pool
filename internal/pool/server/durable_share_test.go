@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"strings"
@@ -50,13 +52,38 @@ func TestDurableShareLostCommitAcknowledgementCanRetry(t *testing.T) {
 	coordinator.shareAccounting = &durableShareAccounting{journal: journal, target: 10, policy: sharejournal.PartialShare}
 	address := "0x1111111111111111111111111111111111111111"
 	c := &client{addr: "test", username: address, authorized: true, sessionID: "test", coordinator: coordinator, rw: bufio.NewReadWriter(bufio.NewReader(bytes.NewReader(nil)), bufio.NewWriter(&writes))}
-	job := &JobData{CreatedAt: time.Now(), SentAt: time.Now(), Difficulty: 1e-9, ParentBytes: make([]byte, 32), NetworkTarget: big.NewInt(1)}
+	job := &JobData{CreatedAt: time.Now(), SentAt: time.Now(), Difficulty: 1e-9, ParentBytes: make([]byte, 32), NetworkTarget: big.NewInt(1), Extranonce1: [4]byte{0, 0, 0, 7}}
+	// Find a deterministic, ordinary share meeting the exact assigned target.
+	// Never let this fixture enter the block-candidate path.
+	var header [80]byte
+	binary.BigEndian.PutUint32(header[:4], job.Version)
+	copy(header[4:36], job.ParentBytes)
+	root := dummyMerkleRoot(job.Extranonce1[:], []byte{0, 0, 0, 1})
+	copy(header[36:68], root[:])
+	binary.BigEndian.PutUint32(header[68:72], 2)
+	binary.BigEndian.PutUint32(header[72:76], job.NBits)
+	var nonce uint32
+	var proof [32]byte
+	found := false
+	for nonce = 0; nonce < 256; nonce++ {
+		binary.BigEndian.PutUint32(header[76:80], nonce)
+		hash := scryptHash(header[:])
+		value := HashToBig(&hash)
+		if meetsShareTarget(value, job.Difficulty) && value.Cmp(job.NetworkTarget) > 0 {
+			copy(proof[:], hash[:])
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("no bounded fixture share meets assigned target")
+	}
 	rememberClientCurrentJob(c, "job-1", job)
-	req := &stratumRequest{ID: 1, Method: "mining.submit", submissionCoordinator: coordinator, Params: []json.RawMessage{json.RawMessage(`"` + address + `"`), json.RawMessage(`"job-1"`), json.RawMessage(`"00000001"`), json.RawMessage(`"00000002"`), json.RawMessage(`"00000003"`)}}
+	req := &stratumRequest{ID: 1, Method: "mining.submit", submissionCoordinator: coordinator, Params: []json.RawMessage{json.RawMessage(`"` + address + `"`), json.RawMessage(`"job-1"`), json.RawMessage(`"00000001"`), json.RawMessage(`"00000002"`), json.RawMessage(fmt.Sprintf(`"%08x"`, nonce))}}
 	if err := newSubmitPipeline(c, req, time.Now()).run(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(writes.String(), "share accounting pending") {
+	if journal.calls != 1 || journal.share.ID != proof || !strings.Contains(writes.String(), "share accounting pending") {
 		t.Fatalf("first response=%s", writes.String())
 	}
 	writes.Reset()

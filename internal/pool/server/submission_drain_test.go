@@ -67,10 +67,11 @@ func TestSubmissionDrainWaitsForIngressThenFencesNewWork(t *testing.T) {
 func TestSubmissionDrainAdminReadyAndIdentityBoundResume(t *testing.T) {
 	journal := &coordinatorJournal{}
 	installSubmissionDrainTestState(t, journal)
-	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "true")
+	auth := setupRuntimeAdminTest(t)
 
 	pause := httptest.NewRequest(http.MethodPost, "/admin/submission-drain?action=pause&operation_id=dataset-switch-0001&timeout_ms=500", nil)
 	pause.RemoteAddr = "127.0.0.1:12345"
+	pause.Header.Set("Authorization", auth)
 	pauseResponse := httptest.NewRecorder()
 	handleSubmissionDrainAdmin(pauseResponse, pause)
 	if pauseResponse.Code != http.StatusOK || !strings.Contains(pauseResponse.Body.String(), `"classification":"drained"`) {
@@ -79,6 +80,7 @@ func TestSubmissionDrainAdminReadyAndIdentityBoundResume(t *testing.T) {
 
 	wrongResume := httptest.NewRequest(http.MethodPost, "/admin/submission-drain?action=resume&operation_id=dataset-switch-other", nil)
 	wrongResume.RemoteAddr = "127.0.0.1:12345"
+	wrongResume.Header.Set("Authorization", auth)
 	wrongResponse := httptest.NewRecorder()
 	handleSubmissionDrainAdmin(wrongResponse, wrongResume)
 	if wrongResponse.Code != http.StatusConflict || !strings.Contains(wrongResponse.Body.String(), `"classification":"drain_owner_mismatch"`) {
@@ -87,6 +89,7 @@ func TestSubmissionDrainAdminReadyAndIdentityBoundResume(t *testing.T) {
 
 	resume := httptest.NewRequest(http.MethodPost, "/admin/submission-drain?action=resume&operation_id=dataset-switch-0001", nil)
 	resume.RemoteAddr = "127.0.0.1:12345"
+	resume.Header.Set("Authorization", auth)
 	resumeResponse := httptest.NewRecorder()
 	handleSubmissionDrainAdmin(resumeResponse, resume)
 	if resumeResponse.Code != http.StatusOK || !strings.Contains(resumeResponse.Body.String(), `"classification":"resumed"`) {
@@ -98,10 +101,11 @@ func TestSubmissionDrainAdminTimesOutFailClosedAndRequiresLoopback(t *testing.T)
 	journal := &coordinatorJournal{haveCandidate: true}
 	journal.view.State = "pending"
 	installSubmissionDrainTestState(t, journal)
-	t.Setenv("POOL_RUNTIME_ADMIN_ENABLED", "true")
+	auth := setupRuntimeAdminTest(t)
 
 	remote := httptest.NewRequest(http.MethodPost, "/admin/submission-drain?action=pause&operation_id=dataset-switch-0002&timeout_ms=100", nil)
 	remote.RemoteAddr = "192.168.1.20:12345"
+	remote.Header.Set("Authorization", auth)
 	remoteResponse := httptest.NewRecorder()
 	handleSubmissionDrainAdmin(remoteResponse, remote)
 	if remoteResponse.Code != http.StatusNotFound {
@@ -110,6 +114,7 @@ func TestSubmissionDrainAdminTimesOutFailClosedAndRequiresLoopback(t *testing.T)
 
 	pause := httptest.NewRequest(http.MethodPost, "/admin/submission-drain?action=pause&operation_id=dataset-switch-0002&timeout_ms=100", nil)
 	pause.RemoteAddr = "127.0.0.1:12345"
+	pause.Header.Set("Authorization", auth)
 	pauseResponse := httptest.NewRecorder()
 	handleSubmissionDrainAdmin(pauseResponse, pause)
 	if pauseResponse.Code != http.StatusConflict || !strings.Contains(pauseResponse.Body.String(), `"classification":"candidate_drain_timeout"`) {
